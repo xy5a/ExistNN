@@ -1,0 +1,17 @@
+# Build outputs
+build/
+*.o
+*.elf
+*.exp
+
+# Datasets / local test binaries
+*.bin
+
+# Python
+__pycache__/
+*.py[cod]
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
