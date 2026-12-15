@@ -30,6 +30,7 @@ ExistNN/
 ├── docs/
 │   ├── API_REFERENCE.md                   # Complete API reference for core & ExistOS headers
 │   ├── ENN_FORMAT.md                      # .enn v1 binary format & quantization specification
+│   ├── PYTORCH_EXPORT.md                  # PyTorch PTQ -> .enn conversion & C header guide
 │   └── PORTING_AND_TUNING.md              # ExistOS integration, memory budget & tuning guide
 ├── examples/
 │   ├── common/
@@ -52,6 +53,7 @@ ExistNN/
 │       ├── train_export_chess.py          # PeSTO-distilled 768->32->16->1 NNUE-lite trainer
 │       └── chess_nnue.enn                 # Quantized INT8 Chess NNUE-lite model (25.9 KB)
 └── tools/
+    ├── export_pytorch.py                  # PyTorch PTQ -> .enn v1 exporter, C header gen & inspector
     ├── profile_expemu.py                  # Unicorn-based per-layer ARM926EJ-S instruction profiler
     └── run_expemu_headless.py             # Headless EXPEmulator runner
 ```
@@ -90,4 +92,5 @@ Measured on real HP 39gII silicon (STMP3770 ARM926EJ-S, ExistOS2, `existos_perf_
 
 - [API Reference](docs/API_REFERENCE.md)
 - [`.enn` v1 Binary Format Specification](docs/ENN_FORMAT.md)
+- [PyTorch to `.enn` Export Guide](docs/PYTORCH_EXPORT.md)
 - [ExistOS Porting & Performance Tuning Guide](docs/PORTING_AND_TUNING.md)
