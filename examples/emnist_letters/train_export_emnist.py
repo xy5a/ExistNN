@@ -122,19 +122,20 @@ class EmnistCNN:
 
         flat = a3.reshape(N, 768)
         z4 = flat @ self.params['w4'].T + self.params['b4']
-        a4 = np.maximum(0, z4)
+        sig4 = 1.0 / (1.0 + np.exp(-np.clip(z4, -20.0, 20.0)))
+        a4 = z4 * sig4  # SiLU (Swish) activation on FC1
 
         logits = a4 @ self.params['w5'].T + self.params['b5']
 
         if not train:
-            return logits, {'a1': a1, 'p1': p1, 'a2': a2, 'p2': p2, 'a3': a3, 'a4': a4, 'logits': logits}
-        cache = (x, c1_col, z1, a1.shape, idx1, p1, c2_col, z2, a2.shape, idx2, p2, c3_col, z3, a3.shape, flat, z4, a4)
+            return logits, {'a1': a1, 'p1': p1, 'a2': a2, 'p2': p2, 'a3': a3, 'z4': z4, 'a4': a4, 'logits': logits}
+        cache = (x, c1_col, z1, a1.shape, idx1, p1, c2_col, z2, a2.shape, idx2, p2, c3_col, z3, a3.shape, flat, z4, sig4, a4)
         return logits, cache
 
     def step(self, x, y, lr=2e-3, wd=1e-4):
         N = x.shape[0]
         logits, cache = self.forward(x, train=True)
-        (x, c1_col, z1, a1_sh, idx1, p1, c2_col, z2, a2_sh, idx2, p2, c3_col, z3, a3_sh, flat, z4, a4) = cache
+        (x, c1_col, z1, a1_sh, idx1, p1, c2_col, z2, a2_sh, idx2, p2, c3_col, z3, a3_sh, flat, z4, sig4, a4) = cache
 
         shifted = logits - np.max(logits, axis=1, keepdims=True)
         probs = np.exp(shifted)
@@ -150,7 +151,7 @@ class EmnistCNN:
         grads['b5'] = np.sum(dlogits, axis=0)
         da4 = dlogits @ self.params['w5']
 
-        dz4 = da4 * (z4 > 0)
+        dz4 = da4 * (sig4 * (1.0 + z4 * (1.0 - sig4)))
         grads['w4'] = dz4.T @ flat + wd * self.params['w4']
         grads['b4'] = np.sum(dz4, axis=0)
         da3 = (dz4 @ self.params['w4']).reshape(a3_sh)
@@ -256,6 +257,8 @@ def export_enn(path, q_layers, fc1_w4=None):
 
     tensor_metas = []
     for idx, (sh, wq, bq, mults, shifts) in enumerate(q_layers):
+        # Conv1/Conv2/Conv3 use fused ReLU [0, 127]; FC1 (idx=3) uses SiLU LUT -> [-128, 127]; FC2 -> [-128, 127]
+        act_min, act_max = (0, 127) if idx < 3 else (-128, 127)
         if idx == 3 and fc1_w4 is not None:
             _, _, b4q, m4, s4, packed_rows = fc1_w4
             oc, ic = sh[0], sh[1]
@@ -265,10 +268,10 @@ def export_enn(path, q_layers, fc1_w4=None):
                 buf.extend(row)
             w_size = len(buf) - w_off
             tensor_metas.append(struct.pack(
-                '<III4HBBHibbH',
+                '<III4HBBbbibbH',
                 w_off, w_size, 0,
                 oc, ic, 1, 1,
-                1, 0, 0,  # Q_DTYPE_I4, per_channel=0
+                1, 0, act_min, act_max,  # Q_DTYPE_I4, per_channel=0
                 int(m4), int(s4), 0, 32,
             ))
             align4()
@@ -276,10 +279,10 @@ def export_enn(path, q_layers, fc1_w4=None):
             buf.extend(b4q.tobytes())
             b_size = len(buf) - b_off
             tensor_metas.append(struct.pack(
-                '<III4HBBHibbH',
+                '<III4HBBbbibbH',
                 b_off, b_size, 0,
                 oc, 1, 1, 1,
-                2, 0, 0,
+                2, 0, -128, 127,
                 0, 0, 0, 0,
             ))
             continue
@@ -302,10 +305,10 @@ def export_enn(path, q_layers, fc1_w4=None):
 
         dims = (sh[0], sh[1], sh[2], sh[3]) if len(sh) == 4 else (sh[0], sh[1], 1, 1)
         tensor_metas.append(struct.pack(
-            '<III4HBBHibbH',
+            '<III4HBBbbibbH',
             w_off, w_size, qp_off,
             dims[0], dims[1], dims[2], dims[3],
-            0, 1, 0,  # Q_DTYPE_I8, per_channel=1
+            0, 1, act_min, act_max,  # Q_DTYPE_I8, per_channel=1
             int(mults[0]), int(shifts[0]), 0, 0,
         ))
 
@@ -314,10 +317,10 @@ def export_enn(path, q_layers, fc1_w4=None):
         buf.extend(bq.tobytes())
         b_size = len(buf) - b_off
         tensor_metas.append(struct.pack(
-            '<III4HBBHibbH',
+            '<III4HBBbbibbH',
             b_off, b_size, 0,
             oc, 1, 1, 1,
-            2, 0, 0,
+            2, 0, -128, 127,
             0, 0, 0, 0,
         ))
 
@@ -327,7 +330,37 @@ def export_enn(path, q_layers, fc1_w4=None):
     print(f"Exported {path} ({len(buf)} bytes)")
 
 
-def eval_int8_bitexact(x_q_batch, q_layers, fc1_w4=None):
+def build_silu_lut_q16(scale_q16):
+    """Bit-exact replica of ExistNN C q_lut_init_silu (pure-integer Q16.16)."""
+    def q_sigmoid_q16(x_q16):
+        if x_q16 >= 655360: return 65536
+        if x_q16 <= -655360: return 0
+        if x_q16 < 0: return 65536 - q_sigmoid_q16(-x_q16)
+        ln2 = 45426
+        k = x_q16 // ln2
+        r = x_q16 - k * ln2
+        r2 = (r * r) >> 16
+        r3 = (r2 * r) >> 16
+        r4 = (r3 * r) >> 16
+        r5 = (r4 * r) >> 16
+        exp_neg_r = max(0, 65536 - r + (r2 >> 1) - (r3 // 6) + (r4 // 24) - (r5 // 120))
+        exp_neg_x = ((exp_neg_r + (1 << (k - 1))) >> k) if k > 0 else exp_neg_r
+        denom = 65536 + exp_neg_x
+        return ((65536 * 65536) + (denom >> 1)) // denom
+
+    lut = np.zeros(256, dtype=np.int8)
+    for i in range(256):
+        qv = i - 256 if i >= 128 else i
+        x_q16 = qv * scale_q16
+        sig = q_sigmoid_q16(x_q16)
+        y_q16 = (x_q16 * sig + 32768) >> 16
+        half = scale_q16 >> 1
+        q = ((y_q16 + half) // scale_q16) if y_q16 >= 0 else -((-y_q16 + half) // scale_q16)
+        lut[i] = np.int8(max(-128, min(127, q)))
+    return lut
+
+
+def eval_int8_bitexact(x_q_batch, q_layers, silu_lut, fc1_w4=None):
     N = x_q_batch.shape[0]
     # Conv1
     _, w1q, b1q, m1, s1 = q_layers[0]
@@ -353,21 +386,19 @@ def eval_int8_bitexact(x_q_batch, q_layers, fc1_w4=None):
     a3q = np.maximum(0, a3q)
 
     flat = a3q.reshape(N, 768)
-    # FC1
+    # FC1 + SiLU LUT (no ReLU clamp)
     if fc1_w4 is None:
         _, w4q, b4q, m4, s4 = q_layers[3]
         acc4 = flat.astype(np.int32) @ w4q.astype(np.int32).T + b4q
         a4q = np.stack([requant_np(acc4[:, c], m4[c], int(s4[c])) for c in range(256)], axis=1)
     else:
         w4_i4, scale_q15, b4q, m4, s4, _ = fc1_w4
-        # Match ExistNN C kernel exactly: sum_blk((dot * scale_q15) >> 15) + bias
         x_blks = flat.reshape(N, 24, 32).astype(np.int32)
-        # dots: [N, 256, 24]
         dots = np.einsum('nbk,cbk->ncb', x_blks, w4_i4.astype(np.int32))
         scaled = (dots * scale_q15[None, :, :].astype(np.int32)) >> 15
         acc4 = np.sum(scaled, axis=2) + b4q[None, :]
         a4q = requant_np(acc4, m4, int(s4))
-    a4q = np.maximum(0, a4q)
+    a4q = silu_lut[a4q.view(np.uint8)]
 
     # FC2
     _, w5q, b5q, m5, s5 = q_layers[4]
@@ -421,7 +452,13 @@ def main():
     s_a1 = float(np.percentile(np.abs(acts['a1']), 99.95)) / 127.0
     s_a2 = float(np.percentile(np.abs(acts['a2']), 99.95)) / 127.0
     s_a3 = float(np.percentile(np.abs(acts['a3']), 99.95)) / 127.0
-    s_a4 = float(np.percentile(np.abs(acts['a4']), 99.95)) / 127.0
+    # Shared Q16 scale for FC1 pre/post SiLU LUT (bit-exact with q_lut_init_silu)
+    s_fc1_raw = max(float(np.percentile(np.abs(acts['z4']), 99.95)),
+                    float(np.percentile(np.abs(acts['a4']), 99.95))) / 127.0
+    fc1_silu_scale_q16 = max(1, int(round(s_fc1_raw * 65536.0)))
+    s_a4 = fc1_silu_scale_q16 / 65536.0
+    silu_lut = build_silu_lut_q16(fc1_silu_scale_q16)
+    print(f"EMNIST_FC1_SILU_SCALE_Q16 = {fc1_silu_scale_q16} (scale={s_a4:.6f})")
     s_out = float(np.percentile(np.abs(acts['logits']), 99.95)) / 127.0
 
     layer_defs = [
@@ -451,8 +488,8 @@ def main():
     fc1_w4 = quantize_fc_w4a8(net.params['w4'], net.params['b4'], s_a3, s_a4)
 
     x_q_2k = x_test_i8[:2000, ..., None]
-    out_w8 = eval_int8_bitexact(x_q_2k, q_layers, fc1_w4=None)
-    out_w4 = eval_int8_bitexact(x_q_2k, q_layers, fc1_w4=fc1_w4)
+    out_w8 = eval_int8_bitexact(x_q_2k, q_layers, silu_lut, fc1_w4=None)
+    out_w4 = eval_int8_bitexact(x_q_2k, q_layers, silu_lut, fc1_w4=fc1_w4)
 
     w8_2k = np.mean(np.argmax(out_w8, axis=1) == y_te[:2000])
     w8_100 = np.mean(np.argmax(out_w8[:100], axis=1) == y_te[:100])

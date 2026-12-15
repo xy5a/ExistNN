@@ -284,7 +284,7 @@ def main():
             buf.extend(b'\x00' * (4 - rem))
 
     tensor_metas = []
-    for sh, wq, bq, mults, shifts in q_layers:
+    for layer_idx, (sh, wq, bq, mults, shifts) in enumerate(q_layers):
         oc = wq.shape[0]
         row_len = wq.shape[1]
         row_aligned = (row_len + 3) & ~3
@@ -305,20 +305,22 @@ def main():
             dims = (sh[0], sh[1], sh[2], sh[3])
         else:
             dims = (sh[0], sh[1], 1, 1)
-        tensor_metas.append(struct.pack('<III4HBBHibbH',
+        # Fuse ReLU [0, 127] into hidden layers; final logits layer stays [-128, 127]
+        act_min, act_max = (0, 127) if layer_idx < len(q_layers) - 1 else (-128, 127)
+        tensor_metas.append(struct.pack('<III4HBBbbibbH',
             w_off, w_size, qp_off,
             dims[0], dims[1], dims[2], dims[3],
-            0, 1, 0,  # Q_DTYPE_I8, per_channel=1
+            0, 1, act_min, act_max,  # Q_DTYPE_I8, per_channel=1
             int(mults[0]), int(shifts[0]), 0, 0))
 
         align4()
         b_off = len(buf)
         buf.extend(bq.tobytes())
         b_size = len(buf) - b_off
-        tensor_metas.append(struct.pack('<III4HBBHibbH',
+        tensor_metas.append(struct.pack('<III4HBBbbibbH',
             b_off, b_size, 0,
             oc, 1, 1, 1,
-            2, 0, 0,  # Q_DTYPE_I32
+            2, 0, -128, 127,  # Q_DTYPE_I32
             0, 0, 0, 0))
 
     buf[dir_start:dir_start + TCOUNT * 32] = b''.join(tensor_metas)

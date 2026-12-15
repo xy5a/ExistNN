@@ -9,7 +9,9 @@ static int8_t  g_arena_a[14336]                __attribute__((aligned(8))); /* >
 static int8_t  g_arena_b[14336]                __attribute__((aligned(8)));
 static uint8_t g_tile_buf[8192]                __attribute__((aligned(8))); /* 8 KB tile -> multi-tile Conv3 & FC1 */
 static uint8_t g_model_ram[160000]             __attribute__((aligned(8))); /* Holds W4A8 (~151 KB) in RAM ZeroCopy */
-static int8_t  g_relu_lut[256];
+static int8_t  g_silu_lut[256]                 __attribute__((aligned(4))); /* Zero-float Q16 SiLU LUT for FC1 */
+
+#define EMNIST_FC1_SILU_SCALE_Q16 5680
 
 static const char *const k_layer_names[7] = { "C1", "P1", "C2", "P2", "C3", "FC1", "FC2" };
 
@@ -23,27 +25,25 @@ static const char *const k_layer_names[7] = { "C1", "P1", "C2", "P2", "C3", "FC1
 static void run_emnist_timed(q_ctx_t *ctx, const q_tensor_t *t, uint32_t us[7]) {
     uint32_t t0, t1;
 
+    /* ReLU is fused into Conv1/Conv2/Conv3/FC1 requantization via q_tensor_set_relu() */
     t0 = llapi_get_tick_us();
     q_conv2d_stream(ctx, &t[0], &t[1], g_arena_a, 28, 28, g_arena_b, 1, 1);
-    q_lut_apply(g_arena_b, 28 * 28 * 16, g_relu_lut);
     t1 = llapi_get_tick_us(); if (us) us[0] = t1 - t0; t0 = t1;
 
     q_maxpool2x2_nhwc(g_arena_b, 28, 28, 16, g_arena_a);
     t1 = llapi_get_tick_us(); if (us) us[1] = t1 - t0; t0 = t1;
 
     q_conv2d_stream(ctx, &t[2], &t[3], g_arena_a, 14, 14, g_arena_b, 1, 1);
-    q_lut_apply(g_arena_b, 14 * 14 * 32, g_relu_lut);
     t1 = llapi_get_tick_us(); if (us) us[2] = t1 - t0; t0 = t1;
 
     q_maxpool2x2_nhwc(g_arena_b, 14, 14, 32, g_arena_a);
     t1 = llapi_get_tick_us(); if (us) us[3] = t1 - t0; t0 = t1;
 
     q_conv2d_stream(ctx, &t[4], &t[5], g_arena_a, 7, 7, g_arena_b, 2, 1);
-    q_lut_apply(g_arena_b, 4 * 4 * 48, g_relu_lut);
     t1 = llapi_get_tick_us(); if (us) us[4] = t1 - t0; t0 = t1;
 
     q_linear_stream(ctx, &t[6], &t[7], g_arena_b, g_arena_a);
-    q_lut_apply(g_arena_a, 256, g_relu_lut);
+    q_lut_apply(g_arena_a, 256, g_silu_lut);
     t1 = llapi_get_tick_us(); if (us) us[5] = t1 - t0; t0 = t1;
 
     q_linear_stream(ctx, &t[8], &t[9], g_arena_a, g_arena_b);
@@ -81,7 +81,7 @@ static uint32_t eval_dataset(const char *tag, q_ctx_t *ctx, const q_tensor_t *t,
 
 static void app_main(void) {
     existos_perf_max();
-    q_lut_init_relu(g_relu_lut, 0);
+    q_lut_init_silu(g_silu_lut, EMNIST_FC1_SILU_SCALE_Q16, 0, EMNIST_FC1_SILU_SCALE_Q16, 0);
 
     llapi_disp_clean(255);
     bench_lcd_line(0, "ExistNN EMNIST A-Z");

@@ -1,5 +1,7 @@
 #include "exist_nn.h"
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -179,6 +181,10 @@ static void build_demo_enn(void) {
         for (int c = 0; c < 10; ++c) b[c] = c * 11 - 50;
     }
 
+    for (int i = 0; i < 8; ++i) {
+        q_tensor_set_clamp(&t[i], -128, 127);
+    }
+
     memcpy(g_sim_flash + hdr_off, &hdr, sizeof(hdr));
     memcpy(g_sim_flash + dir_off, t, sizeof(t));
 }
@@ -212,6 +218,71 @@ static int test_kernel_parity(void) {
         if (d4[0] != r8 || d4[1] != r8 || d4[2] != r8 || d4[3] != r8) {
             printf("FAIL q_dot4_i8 len=%d\n", len);
             return -1;
+        }
+    }
+
+    /* Verify q_relu_i8 (SWAR zp=0 & general zp, aligned & unaligned) against LUT */
+    int8_t zps[] = { 0, -17, 23 };
+    for (size_t z = 0; z < sizeof(zps); ++z) {
+        int8_t lut[256];
+        q_lut_init_relu(lut, zps[z]);
+        for (int off = 0; off < 4; ++off) {
+            int8_t a[259], b[259];
+            for (int i = 0; i < 259; ++i) a[i] = b[i] = (int8_t)(i - 128);
+            q_relu_i8(a + off, 259 - off, zps[z]);
+            q_lut_apply(b + off, 259 - off, lut);
+            if (memcmp(a, b, 259) != 0) {
+                printf("FAIL q_relu_i8 zp=%d off=%d\n", (int)zps[z], off);
+                return -1;
+            }
+        }
+    }
+
+    /* Verify q_leaky_relu_i8 (shift=3 -> slope 0.125) */
+    {
+        int8_t lr[256];
+        for (int i = 0; i < 256; ++i) lr[i] = (int8_t)(i - 128);
+        q_leaky_relu_i8(lr, 256, 0, 3);
+        for (int i = 0; i < 256; ++i) {
+            int v = i - 128;
+            int exp_v = (v < 0) ? (v >> 3) : v;
+            if (lr[i] != (int8_t)exp_v) {
+                printf("FAIL q_leaky_relu_i8 i=%d got=%d exp=%d\n", i, (int)lr[i], exp_v);
+                return -1;
+            }
+        }
+    }
+
+    /* Verify pure-integer Q16 LUT initializers (Sigmoid, Tanh, SiLU, GELU) <= 1 LSB vs FP64 */
+    {
+        int8_t lut_sig[256], lut_tanh[256], lut_silu[256], lut_gelu[256];
+        int32_t s_in = 3096;   /* ~6.0 / 127.0 in Q16 */
+        int32_t s_unit = 516;  /* ~1.0 / 127.0 in Q16 */
+        q_lut_init_sigmoid(lut_sig, s_in, 0, s_unit, 0);
+        q_lut_init_tanh(lut_tanh, s_in, 0, s_unit, 0);
+        q_lut_init_silu(lut_silu, s_in, 0, s_in, 0);
+        q_lut_init_gelu(lut_gelu, s_in, 0, s_in, 0);
+
+        double ds_in = (double)s_in / 65536.0;
+        double ds_u  = (double)s_unit / 65536.0;
+        for (int i = 0; i < 256; ++i) {
+            double x = (double)(int8_t)(uint8_t)i * ds_in;
+            double ref_sig  = 1.0 / (1.0 + exp(-x));
+            double ref_tanh = tanh(x);
+            double ref_silu = x / (1.0 + exp(-x));
+            double ref_gelu = x / (1.0 + exp(-1.702 * x));
+            int q_sig  = (int)llround(ref_sig  / ds_u);  if (q_sig  > 127) q_sig  = 127; if (q_sig  < -128) q_sig  = -128;
+            int q_tanh = (int)llround(ref_tanh / ds_u);  if (q_tanh > 127) q_tanh = 127; if (q_tanh < -128) q_tanh = -128;
+            int q_silu = (int)llround(ref_silu / ds_in); if (q_silu > 127) q_silu = 127; if (q_silu < -128) q_silu = -128;
+            int q_gelu = (int)llround(ref_gelu / ds_in); if (q_gelu > 127) q_gelu = 127; if (q_gelu < -128) q_gelu = -128;
+            if (abs((int)lut_sig[i]  - q_sig)  > 1 ||
+                abs((int)lut_tanh[i] - q_tanh) > 1 ||
+                abs((int)lut_silu[i] - q_silu) > 1 ||
+                abs((int)lut_gelu[i] - q_gelu) > 1) {
+                printf("FAIL LUT accuracy idx=%d x=%.3f sig=%d/%d tanh=%d/%d silu=%d/%d gelu=%d/%d\n",
+                       i, x, lut_sig[i], q_sig, lut_tanh[i], q_tanh, lut_silu[i], q_silu, lut_gelu[i], q_gelu);
+                return -1;
+            }
         }
     }
     return 0;
@@ -273,21 +344,21 @@ int main(void) {
     for (int i = 0; i < 10; ++i) printf(" %d", (int)g_arena_a[i]);
     printf("\n  Output FNV-1a    : 0x%08X\n", out_hash);
 
-    /* Verify v0.3.0 zero-copy direct_base path gives bit-exact identical hash */
+    /* Verify v0.3.0 zero-copy direct_base + fused ReLU (act_min/act_max) parity */
     ctx.direct_base = g_sim_flash;
+    q_tensor_set_relu(&tensors[0], 0);
+    q_tensor_set_relu(&tensors[2], 0);
+    q_tensor_set_relu(&tensors[4], 0);
     memcpy(g_arena_a, g_input_copy, sizeof(g_input_copy));
     q_conv2d_stream(&ctx, &tensors[0], &tensors[1], g_arena_a, 28, 28, g_arena_b, 2, 1);
-    q_lut_apply(g_arena_b, 14 * 14 * 8, g_relu_lut);
     q_conv2d_stream(&ctx, &tensors[2], &tensors[3], g_arena_b, 14, 14, g_arena_a, 2, 1);
-    q_lut_apply(g_arena_a, 7 * 7 * 16, g_relu_lut);
     q_linear_stream(&ctx, &tensors[4], &tensors[5], g_arena_a, g_arena_b);
-    q_lut_apply(g_arena_b, 32, g_relu_lut);
     q_linear_stream(&ctx, &tensors[6], &tensors[7], g_arena_b, g_arena_a);
     uint32_t zc_hash = fnv1a_hash(g_arena_a, 10);
     if (zc_hash != out_hash) {
-        printf("FAIL zero-copy direct_base hash mismatch: 0x%08X != 0x%08X\n", zc_hash, out_hash);
+        printf("FAIL zero-copy + fused-ReLU hash mismatch: 0x%08X != 0x%08X\n", zc_hash, out_hash);
         return 1;
     }
-    printf("[PASS] Zero-copy direct_base parity (FNV-1a: 0x%08X)\n", zc_hash);
+    printf("[PASS] Zero-copy + fused-ReLU parity (FNV-1a: 0x%08X)\n", zc_hash);
     return 0;
 }

@@ -210,8 +210,9 @@ int32_t q_dot_i4_i8(const uint8_t *w_packed, const int8_t *x, int len) {
 #endif
 }
 
-/* 64-bit intermediate fixed-point requantization (bit-exact across x86 & ARM9) */
-int8_t q_requant(int32_t acc, int32_t mult, int8_t shift, int8_t zp) {
+/* 64-bit intermediate fixed-point requantization with fused [min_val, max_val] clamp */
+static inline int8_t q_requant_inline(int32_t acc, int32_t mult, int8_t shift, int8_t zp,
+                                      int32_t min_val, int32_t max_val) {
     int64_t prod = (int64_t)acc * (int64_t)mult;
     int32_t res;
     if (shift > 0) {
@@ -223,14 +224,79 @@ int8_t q_requant(int32_t acc, int32_t mult, int8_t shift, int8_t zp) {
         res = (int32_t)prod;
     }
     res += (int32_t)zp;
-    if (res > 127)  res = 127;
-    if (res < -128) res = -128;
+    if (res > max_val) res = max_val;
+    if (res < min_val) res = min_val;
     return (int8_t)res;
 }
 
-/* --- L2 LUT --- */
-void q_lut_apply(int8_t *data, int len, const int8_t lut[256]) {
+int8_t q_requant_clamp(int32_t acc, int32_t mult, int8_t shift, int8_t zp,
+                       int8_t min_val, int8_t max_val) {
+    return q_requant_inline(acc, mult, shift, zp, (int32_t)min_val, (int32_t)max_val);
+}
+
+int8_t q_requant(int32_t acc, int32_t mult, int8_t shift, int8_t zp) {
+    return q_requant_inline(acc, mult, shift, zp, -128, 127);
+}
+
+
+/* --- L2 Activations & LUT --- */
+/* Fast branchless ReLU: 4-byte SWAR path for zp == 0, predicated cmp for general zp */
+void q_relu_i8(int8_t *data, int len, int8_t zp) {
+    int i = 0;
+    if (zp == 0) {
+        /* Align head to 4-byte boundary */
+        while (i < len && (((uintptr_t)(data + i)) & 3u) != 0) {
+            int8_t v = data[i];
+            data[i] = (v < 0) ? 0 : v;
+            ++i;
+        }
+        /* 4-byte SWAR: for each signed byte, clear byte if sign bit (0x80) is set.
+         * s = w & 0x80808080; zero_mask = (s - (s >> 7)) | s (no cross-byte borrow). */
+        uint32_t *wp = (uint32_t *)(data + i);
+        int words = (len - i) >> 2;
+        for (int k = 0; k < words; ++k) {
+            uint32_t w = wp[k];
+            uint32_t s = w & 0x80808080u;
+            uint32_t m = (s - (s >> 7)) | s;
+            wp[k] = w & ~m;
+        }
+        i += words << 2;
+        for (; i < len; ++i) {
+            int8_t v = data[i];
+            data[i] = (v < 0) ? 0 : v;
+        }
+        return;
+    }
+    for (; i < len; ++i) {
+        int8_t v = data[i];
+        if (v < zp) data[i] = zp;
+    }
+}
+
+/* Fast shift-based LeakyReLU: for v < zp, v = zp + ((v - zp) >> neg_shift) */
+void q_leaky_relu_i8(int8_t *data, int len, int8_t zp, uint8_t neg_shift) {
+    int32_t z = (int32_t)zp;
     for (int i = 0; i < len; ++i) {
+        int32_t v = (int32_t)data[i];
+        if (v < z) {
+            data[i] = (int8_t)(z + ((v - z) >> neg_shift));
+        }
+    }
+}
+
+void q_lut_apply(int8_t *data, int len, const int8_t lut[256]) {
+    int i = 0;
+    for (; i <= len - 4; i += 4) {
+        int8_t a = lut[(uint8_t)data[i + 0]];
+        int8_t b = lut[(uint8_t)data[i + 1]];
+        int8_t c = lut[(uint8_t)data[i + 2]];
+        int8_t d = lut[(uint8_t)data[i + 3]];
+        data[i + 0] = a;
+        data[i + 1] = b;
+        data[i + 2] = c;
+        data[i + 3] = d;
+    }
+    for (; i < len; ++i) {
         data[i] = lut[(uint8_t)data[i]];
     }
 }
@@ -239,6 +305,83 @@ void q_lut_init_relu(int8_t lut[256], int8_t zp) {
     for (int i = 0; i < 256; ++i) {
         int8_t v = (int8_t)(uint8_t)i;
         lut[i] = (v < zp) ? zp : v;
+    }
+}
+
+/* Pure-integer Q16.16 sigmoid(x) via range-reduced exp(-x) Taylor series (zero-float, zero-libm) */
+static int32_t q_sigmoid_q16(int32_t x_q16) {
+    if (x_q16 >= 655360)  return 65536; /* x >= +10.0 */
+    if (x_q16 <= -655360) return 0;     /* x <= -10.0 */
+    if (x_q16 < 0) return 65536 - q_sigmoid_q16(-x_q16);
+
+    const int32_t ln2_q16 = 45426; /* round(ln(2) * 65536) */
+    int32_t k = x_q16 / ln2_q16;
+    int32_t r = x_q16 - k * ln2_q16; /* r in [0, ln(2)) */
+
+    int32_t r2 = (int32_t)(((int64_t)r  * r) >> 16);
+    int32_t r3 = (int32_t)(((int64_t)r2 * r) >> 16);
+    int32_t r4 = (int32_t)(((int64_t)r3 * r) >> 16);
+    int32_t r5 = (int32_t)(((int64_t)r4 * r) >> 16);
+    int32_t exp_neg_r = 65536 - r + (r2 >> 1) - (r3 / 6) + (r4 / 24) - (r5 / 120);
+    if (exp_neg_r < 0) exp_neg_r = 0;
+
+    int32_t exp_neg_x = (k > 0) ? ((exp_neg_r + (1 << (k - 1))) >> k) : exp_neg_r;
+    uint32_t denom = (uint32_t)(65536 + exp_neg_x);
+    return (int32_t)((((uint64_t)65536ULL * 65536ULL) + (denom >> 1)) / denom);
+}
+
+static inline int8_t q_quantize_q16(int32_t y_q16, int32_t out_scale_q16, int8_t out_zp) {
+    if (out_scale_q16 <= 0) return out_zp;
+    int32_t half = out_scale_q16 >> 1;
+    int32_t q = (y_q16 >= 0) ? ((y_q16 + half) / out_scale_q16)
+                             : ((y_q16 - half) / out_scale_q16);
+    q += (int32_t)out_zp;
+    if (q > 127)  q = 127;
+    if (q < -128) q = -128;
+    return (int8_t)q;
+}
+
+void q_lut_init_sigmoid(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                        int32_t out_scale_q16, int8_t out_zp) {
+    for (int i = 0; i < 256; ++i) {
+        int32_t qv = (int32_t)(int8_t)(uint8_t)i;
+        int32_t x_q16 = (qv - (int32_t)in_zp) * in_scale_q16;
+        int32_t y_q16 = q_sigmoid_q16(x_q16);
+        lut[i] = q_quantize_q16(y_q16, out_scale_q16, out_zp);
+    }
+}
+
+void q_lut_init_tanh(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp) {
+    for (int i = 0; i < 256; ++i) {
+        int32_t qv = (int32_t)(int8_t)(uint8_t)i;
+        int32_t x_q16 = (qv - (int32_t)in_zp) * in_scale_q16;
+        int32_t y_q16 = 2 * q_sigmoid_q16(2 * x_q16) - 65536;
+        lut[i] = q_quantize_q16(y_q16, out_scale_q16, out_zp);
+    }
+}
+
+void q_lut_init_silu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp) {
+    for (int i = 0; i < 256; ++i) {
+        int32_t qv = (int32_t)(int8_t)(uint8_t)i;
+        int32_t x_q16 = (qv - (int32_t)in_zp) * in_scale_q16;
+        int32_t sig   = q_sigmoid_q16(x_q16);
+        int32_t y_q16 = (int32_t)(((int64_t)x_q16 * sig + 32768) >> 16);
+        lut[i] = q_quantize_q16(y_q16, out_scale_q16, out_zp);
+    }
+}
+
+void q_lut_init_gelu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp) {
+    for (int i = 0; i < 256; ++i) {
+        int32_t qv = (int32_t)(int8_t)(uint8_t)i;
+        int32_t x_q16  = (qv - (int32_t)in_zp) * in_scale_q16;
+        /* Fast GELU: x * sigmoid(1.702 * x), 1.702 * 65536 = 111542 */
+        int32_t xs_q16 = (int32_t)(((int64_t)x_q16 * 111542LL) >> 16);
+        int32_t sig    = q_sigmoid_q16(xs_q16);
+        int32_t y_q16  = (int32_t)(((int64_t)x_q16 * sig + 32768) >> 16);
+        lut[i] = q_quantize_q16(y_q16, out_scale_q16, out_zp);
     }
 }
 
@@ -268,6 +411,7 @@ static int q_load_qparams(q_ctx_t *ctx, const q_tensor_t *w, int ch_start, int c
 static void q_linear_compute_i8(const uint8_t *w_base, uint32_t row_bytes,
                                 const int32_t *b_ptr, const q_quant_t *q_ptr,
                                 const q_quant_t *q_default, int per_ch,
+                                int32_t act_min, int32_t act_max,
                                 const int8_t *in, int in_ch, int chunk, int8_t *out) {
     int c = 0;
     for (; c + 3 < chunk; c += 4) {
@@ -280,14 +424,14 @@ static void q_linear_compute_i8(const uint8_t *w_base, uint32_t row_bytes,
         for (int k = 0; k < 4; ++k) {
             int32_t acc = (b_ptr ? b_ptr[c + k] : 0) + dots[k];
             const q_quant_t *qp = per_ch ? &q_ptr[c + k] : q_default;
-            out[c + k] = q_requant(acc, qp->mult, qp->shift, qp->zp);
+            out[c + k] = q_requant_inline(acc, qp->mult, qp->shift, qp->zp, act_min, act_max);
         }
     }
     for (; c < chunk; ++c) {
         const int8_t *w_row = (const int8_t *)(w_base + (uint32_t)c * row_bytes);
         int32_t acc = (b_ptr ? b_ptr[c] : 0) + q_dot_i8(w_row, in, in_ch);
         const q_quant_t *qp = per_ch ? &q_ptr[c] : q_default;
-        out[c] = q_requant(acc, qp->mult, qp->shift, qp->zp);
+        out[c] = q_requant_inline(acc, qp->mult, qp->shift, qp->zp, act_min, act_max);
     }
 }
 
@@ -297,6 +441,8 @@ int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
     if (!ctx || !w || !in || !out) return Q_ERR_ARG;
     int out_ch = w->dims[0];
     int in_ch  = w->dims[1];
+    int32_t act_min = (int32_t)w->act_min;
+    int32_t act_max = (int32_t)w->act_max;
 
     uint32_t row_bytes = 0;
     int num_blocks = 0;
@@ -319,7 +465,8 @@ int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
         const q_quant_t *q_ptr = per_ch ? (const q_quant_t *)(ctx->direct_base + w->qparam_offset) : NULL;
 
         if (w->dtype == Q_DTYPE_I8) {
-            q_linear_compute_i8(w_base, row_bytes, b_ptr, q_ptr, &w->quant, per_ch, in, in_ch, out_ch, out);
+            q_linear_compute_i8(w_base, row_bytes, b_ptr, q_ptr, &w->quant, per_ch,
+                                act_min, act_max, in, in_ch, out_ch, out);
         } else {
             for (int c = 0; c < out_ch; ++c) {
                 int32_t acc = b_ptr ? b_ptr[c] : 0;
@@ -331,7 +478,7 @@ int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
                 }
                 acc = (int32_t)((acc64 + (1LL << 14)) >> 15);
                 const q_quant_t *qp = per_ch ? &q_ptr[c] : &w->quant;
-                out[c] = q_requant(acc, qp->mult, qp->shift, qp->zp);
+                out[c] = q_requant_inline(acc, qp->mult, qp->shift, qp->zp, act_min, act_max);
             }
         }
         return Q_OK;
@@ -359,7 +506,8 @@ int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
         if (q_load_qparams(ctx, w, oc, chunk, q_buf) != Q_OK) return Q_ERR_IO;
 
         if (w->dtype == Q_DTYPE_I8) {
-            q_linear_compute_i8(w_buf, row_bytes, b_buf, q_buf, &w->quant, 1, in, in_ch, chunk, out + oc);
+            q_linear_compute_i8(w_buf, row_bytes, b_buf, q_buf, &w->quant, 1,
+                                act_min, act_max, in, in_ch, chunk, out + oc);
         } else {
             for (int c = 0; c < chunk; ++c) {
                 int32_t acc = b_buf[c];
@@ -370,7 +518,7 @@ int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
                     acc64 += (int64_t)gdot * (int64_t)blks[blk].scale_q15;
                 }
                 acc = (int32_t)((acc64 + (1LL << 14)) >> 15);
-                out[oc + c] = q_requant(acc, q_buf[c].mult, q_buf[c].shift, q_buf[c].zp);
+                out[oc + c] = q_requant_inline(acc, q_buf[c].mult, q_buf[c].shift, q_buf[c].zp, act_min, act_max);
             }
         }
     }
@@ -381,6 +529,7 @@ int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
 static void q_conv2d_compute_tile(const uint8_t *w_base, uint32_t k_bytes,
                                   const int32_t *b_ptr, const q_quant_t *q_ptr,
                                   const q_quant_t *q_default, int per_ch,
+                                  int32_t act_min, int32_t act_max,
                                   const int8_t *in, int in_h, int in_w, int in_ch,
                                   int kh, int kw, int out_h, int out_w, int out_ch,
                                   int oc, int chunk, int stride, int pad, int8_t *out) {
@@ -427,9 +576,9 @@ static void q_conv2d_compute_tile(const uint8_t *w_base, uint32_t k_bytes,
                         }
                     }
                 }
-                /* 4-row register-tiled output channels */
+                /* 4-row register-tiled output channels with fused [act_min, act_max] */
                 q_linear_compute_i8(w_base, k_bytes, b_ptr, q_ptr, q_default, per_ch,
-                                    patch_buf, patch_len, chunk, out_px);
+                                    act_min, act_max, patch_buf, patch_len, chunk, out_px);
             } else {
                 for (int c = 0; c < chunk; ++c) {
                     const int8_t *kern = (const int8_t *)(w_base + (uint32_t)c * k_bytes);
@@ -446,7 +595,7 @@ static void q_conv2d_compute_tile(const uint8_t *w_base, uint32_t k_bytes,
                         }
                     }
                     const q_quant_t *qp = per_ch ? &q_ptr[c] : q_default;
-                    out_px[c] = q_requant(acc, qp->mult, qp->shift, qp->zp);
+                    out_px[c] = q_requant_inline(acc, qp->mult, qp->shift, qp->zp, act_min, act_max);
                 }
             }
         }
@@ -463,6 +612,8 @@ int q_conv2d_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
     int kh     = w->dims[1];
     int kw     = w->dims[2];
     int in_ch  = w->dims[3];
+    int32_t act_min = (int32_t)w->act_min;
+    int32_t act_max = (int32_t)w->act_max;
 
     int out_h = (in_h + 2 * pad - kh) / stride + 1;
     int out_w = (in_w + 2 * pad - kw) / stride + 1;
@@ -475,8 +626,8 @@ int q_conv2d_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
         int per_ch = (w->per_channel && w->qparam_offset != 0);
         const q_quant_t *q_ptr = per_ch ? (const q_quant_t *)(ctx->direct_base + w->qparam_offset) : NULL;
         q_conv2d_compute_tile(w_base, k_bytes, b_ptr, q_ptr, &w->quant, per_ch,
-                              in, in_h, in_w, in_ch, kh, kw, out_h, out_w, out_ch,
-                              0, out_ch, stride, pad, out);
+                              act_min, act_max, in, in_h, in_w, in_ch, kh, kw,
+                              out_h, out_w, out_ch, 0, out_ch, stride, pad, out);
         return Q_OK;
     }
 
@@ -500,8 +651,8 @@ int q_conv2d_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
         if (q_load_qparams(ctx, w, oc, chunk, q_buf) != Q_OK) return Q_ERR_IO;
 
         q_conv2d_compute_tile(w_buf, k_bytes, b_buf, q_buf, &w->quant, 1,
-                              in, in_h, in_w, in_ch, kh, kw, out_h, out_w, out_ch,
-                              oc, chunk, stride, pad, out);
+                              act_min, act_max, in, in_h, in_w, in_ch, kh, kw,
+                              out_h, out_w, out_ch, oc, chunk, stride, pad, out);
     }
     return Q_OK;
 }

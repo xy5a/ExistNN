@@ -10,7 +10,7 @@ CFLAGS_COMMON = -O3 -Wall -Wextra -Iinclude
 ARM9_FLAGS    = -mcpu=arm926ej-s -marm -mfloat-abi=soft
 BARE_FLAGS    = $(ARM9_FLAGS) -O3 -Wall -Wextra -Iinclude -ffreestanding -fno-builtin -T $(EXISTOS_LD) -nostartfiles -nostdlib
 
-.PHONY: all test-pc test-arm9 exp-lenet exp-emnist clean
+.PHONY: all test-pc test-arm9 test-chess exp-lenet exp-emnist exp-chess clean
 
 all: test-pc
 
@@ -18,7 +18,7 @@ build:
 	mkdir -p build
 
 test-pc: build
-	$(CC) $(CFLAGS_COMMON) src/exist_nn.c examples/mvp_test/test_exist_nn.c -o build/test_x86
+	$(CC) $(CFLAGS_COMMON) src/exist_nn.c examples/mvp_test/test_exist_nn.c -lm -o build/test_x86
 	./build/test_x86
 
 test-arm9: build
@@ -38,6 +38,15 @@ exp-emnist: build
 	$(BARE_CC) $(BARE_FLAGS) examples/emnist_letters/emnist_existos.c src/exist_nn.c -lgcc -o build/emnist_existos.elf
 	$(OBJCOPY) -O binary build/emnist_existos.elf build/emnist_existos.exp
 	$(SIZE) build/emnist_existos.elf
+
+test-chess: build
+	$(CC) $(CFLAGS_COMMON) src/exist_nn.c examples/chess_ai/chess_pc.c -o build/chess_pc
+	./build/chess_pc
+
+exp-chess: build
+	$(BARE_CC) $(BARE_FLAGS) examples/chess_ai/chess_existos.c src/exist_nn.c -lgcc -o build/chess_existos.elf
+	$(OBJCOPY) -O binary build/chess_existos.elf build/chess_existos.exp
+	$(SIZE) build/chess_existos.elf
 
 clean:
 	rm -rf build

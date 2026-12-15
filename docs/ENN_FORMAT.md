@@ -52,7 +52,8 @@ All section offsets and per-row payloads are **4-byte aligned**.
 | `12` | `uint16_t[4]` | `dims` | Conv2D: `[Out, KH, KW, In]` (OHWI); Linear: `[Out, In, 1, 1]`; Bias: `[Out, 1, 1, 1]` |
 | `20` | `uint8_t` | `dtype` | `0 = Q_DTYPE_I8`, `1 = Q_DTYPE_I4`, `2 = Q_DTYPE_I32` |
 | `21` | `uint8_t` | `per_channel` | `0 = per-tensor` (use `quant`), `1 = per-channel` (use `qparam_offset`) |
-| `22` | `uint16_t` | `reserved` | Zero-filled |
+| `22` | `int8_t` | `act_min` | Fused activation lower clamp (`-128` for linear/unclamped, `zp` for fused ReLU) |
+| `23` | `int8_t` | `act_max` | Fused activation upper clamp (`127` for linear/ReLU, quantized `6` for ReLU6) |
 | `24` | `q_quant_t` | `quant` | Default / per-tensor quantization parameters |
 
 ---
@@ -89,15 +90,17 @@ typedef struct {
 
 ---
 
-## 4. Requantization Arithmetic
+## 4. Requantization & Fused Activation Arithmetic
 
-Given an INT32 accumulator `acc`, `q_requant` computes:
+Given an INT32 accumulator `acc`, `q_requant_clamp` computes:
 
 ```c
 int64_t prod = (int64_t)acc * (int64_t)mult;
 int64_t res  = (shift > 0) ? ((prod + (1LL << (shift - 1))) >> shift) : (prod << (-shift));
 res += zp;
-return clamp(res, -128, 127);
+return clamp(res, act_min, act_max);
 ```
+
+`act_min` and `act_max` are applied directly without special-case fallbacks: exporters write `(-128, 127)` for unclamped/linear layers (or layers followed by a nonlinear LUT) and `(zp, 127)` for fused ReLU with zero extra memory pass.
 
 This matches the `SMULL`-based 64-bit arithmetic on ARM926EJ-S and produces identical outputs on x86_64, ARM64, and ARMv5TEJ.

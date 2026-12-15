@@ -68,15 +68,27 @@ typedef struct {
   Pure-C reference implementation of `q_dot_i4_i8`.
 - **`int8_t q_requant(int32_t acc, int32_t mult, int8_t shift, int8_t zp)`**
   Computes `clamp(round((int64_t)acc * mult / 2^shift) + zp, -128, 127)` using exact 64-bit integer arithmetic.
+- **`int8_t q_requant_clamp(int32_t acc, int32_t mult, int8_t shift, int8_t zp, int8_t act_min, int8_t act_max)`**
+  Same exact 64-bit requantization as `q_requant`, clamped directly to `[act_min, act_max]` (used for zero-overhead fused ReLU/ReLU6).
 
 ---
 
-### L2: LUT & Post-Processing
+### L2: Activations, LUT & Post-Processing
 
+- **`void q_tensor_set_clamp(q_tensor_t *w, int8_t act_min, int8_t act_max)`**
+  Sets the fused output clamp `[act_min, act_max]` on weight tensor descriptor `w` (e.g., ReLU6 or custom quantized clip) applied inside `q_conv2d_stream` and `q_linear_stream`.
+- **`void q_tensor_set_relu(q_tensor_t *w, int8_t zp)`**
+  Shorthand for `q_tensor_set_clamp(w, zp, 127)` — fuses ReLU directly into the layer's requantization step with zero extra memory pass.
+- **`void q_relu_i8(int8_t *data, int len, int8_t zp)`**
+  Fast in-place branchless standalone ReLU. Uses a 4-byte SWAR bitmask fast path when `zp == 0` (4 elements per word load/store, zero branches, zero LUT) and predicated compare for general `zp`.
+- **`void q_leaky_relu_i8(int8_t *data, int len, int8_t zp, uint8_t neg_shift)`**
+  Fast in-place shift-based LeakyReLU (`v < zp ? zp + ((v - zp) >> neg_shift) : v`, e.g., `neg_shift = 3` for slope `0.125`). Zero LUT, zero float.
 - **`void q_lut_init_relu(int8_t lut[256], int8_t zp)`**
-  Initializes a 256-byte lookup table mapping every `int8_t` value `< zp` to `zp` (quantized ReLU).
+  Initializes a 256-byte lookup table mapping every `int8_t` value `< zp` to `zp` (reference LUT example).
+- **`void q_lut_init_sigmoid / q_lut_init_tanh / q_lut_init_silu / q_lut_init_gelu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp, int32_t out_scale_q16, int8_t out_zp)`**
+  Pure-integer (zero-float, zero-`libm`) Q16.16 LUT initializers for `Sigmoid`, `Tanh`, `SiLU/Swish`, and `GELU` (`x * sigmoid(1.702 * x)`), accurate to `<= 1 LSB` across all 256 INT8 values.
 - **`void q_lut_apply(int8_t *data, int len, const int8_t lut[256])`**
-  Applies an arbitrary 256-byte elementwise LUT in-place (`data[i] = lut[(uint8_t)data[i]]`). Works for ReLU, GELU, SiLU, Swish, or Tanh with zero runtime math.
+  Applies an arbitrary 256-byte elementwise LUT in-place (4× unrolled to hide ARM926EJ-S `LDRSB` latency).
 - **`int q_argmax_i8(const int8_t *v, int len)`**
   Returns the index of the maximum `int8_t` element in `v[0..len-1]`.
 
@@ -87,9 +99,9 @@ typedef struct {
 All activations use **NHWC** layout (`[H, W, C]`); Conv2D weights use **OHWI** layout (`[Out, KH, KW, In]`).
 
 - **`int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b, const int8_t *in, int8_t *out)`**
-  Fully-connected layer (`w->dims = [Out, In, 1, 1]`). Supports both `Q_DTYPE_I8` (using `q_dot4_i8` in 4-row tiles + tail) and `Q_DTYPE_I4` (block-interleaved `q_block_i4_t`, `group_size = 32`). `b` may be `NULL` for bias-free layers.
+  Fully-connected layer (`w->dims = [Out, In, 1, 1]`). Supports both `Q_DTYPE_I8` (using `q_dot4_i8` in 4-row tiles + tail) and `Q_DTYPE_I4` (block-interleaved `q_block_i4_t`, `group_size = 32`). `b` may be `NULL` for bias-free layers. Automatically fuses `[w->act_min, w->act_max]` clamping directly into requantization.
 - **`int q_conv2d_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b, const int8_t *in, int in_h, int in_w, int8_t *out, int stride, int pad)`**
-  2D convolution (`w->dims = [Out, KH, KW, In]`, `Q_DTYPE_I8`). Builds single-pixel `im2col` patches on the stack (with a branchless fast path for interior pixels) and computes 4 output channels at a time via `q_dot4_i8`. Maximum single-pixel patch size is `512` bytes (`KH * KW * In <= 512`).
+  2D convolution (`w->dims = [Out, KH, KW, In]`, `Q_DTYPE_I8`). Builds single-pixel `im2col` patches on the stack (with a branchless fast path for interior pixels) and computes 4 output channels at a time via `q_dot4_i8`. Maximum single-pixel patch size is `512` bytes (`KH * KW * In <= 512`). Automatically fuses `[w->act_min, w->act_max]` clamping directly into requantization.
 - **`void q_maxpool2x2_nhwc(const int8_t *in, int in_h, int in_w, int ch, int8_t *out)`**
   2×2 stride-2 max pooling in NHWC layout (`out_h = in_h / 2`, `out_w = in_w / 2`).
 

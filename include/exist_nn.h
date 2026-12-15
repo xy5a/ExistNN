@@ -54,7 +54,7 @@ typedef struct {
     uint8_t  reserved[8];
 } q_file_header_t;
 
-/* Tensor metadata in .enn directory (no RAM pointers, 4-byte aligned offsets) */
+/* Tensor metadata in .enn directory (no RAM pointers, 4-byte aligned offsets, 32 bytes) */
 typedef struct {
     uint32_t  offset;       /* weight payload offset in .enn */
     uint32_t  byte_size;    /* payload size in bytes */
@@ -62,7 +62,8 @@ typedef struct {
     uint16_t  dims[4];      /* Conv2D: [Out, H, W, In] (OHWI); Linear: [Out, In, 1, 1] */
     uint8_t   dtype;        /* q_dtype_t */
     uint8_t   per_channel;  /* 0 = per-tensor, 1 = per-channel */
-    uint16_t  reserved;
+    int8_t    act_min;      /* fused output clamp min (e.g. -128 linear, zp for ReLU) */
+    int8_t    act_max;      /* fused output clamp max (e.g. 127 linear/ReLU, q6 for ReLU6) */
     q_quant_t quant;        /* default/per-tensor quant params */
 } q_tensor_t;
 
@@ -95,10 +96,22 @@ int32_t q_dot_i4_i8(const uint8_t *w_packed, const int8_t *x, int len);
 int32_t q_dot_i4_i8_ref(const uint8_t *w_packed, const int8_t *x, int len);
 
 int8_t  q_requant(int32_t acc, int32_t mult, int8_t shift, int8_t zp);
+int8_t  q_requant_clamp(int32_t acc, int32_t mult, int8_t shift, int8_t zp,
+                        int8_t min_val, int8_t max_val);
 
-/* --- L2 LUT & Non-linearities --- */
+/* --- L2 Activations & LUT (zero-float, zero-libm) --- */
+void q_relu_i8(int8_t *data, int len, int8_t zp);
+void q_leaky_relu_i8(int8_t *data, int len, int8_t zp, uint8_t neg_shift);
 void q_lut_apply(int8_t *data, int len, const int8_t lut[256]);
 void q_lut_init_relu(int8_t lut[256], int8_t zp);
+void q_lut_init_sigmoid(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                        int32_t out_scale_q16, int8_t out_zp);
+void q_lut_init_tanh(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp);
+void q_lut_init_silu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp);
+void q_lut_init_gelu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp);
 
 /* --- L3 Streaming Layers (NHWC activations, OHWI conv weights) --- */
 int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
@@ -110,7 +123,7 @@ int q_conv2d_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
 
 void q_maxpool2x2_nhwc(const int8_t *in, int in_h, int in_w, int ch, int8_t *out);
 
-/* --- Inline Context & Post-processing Helpers --- */
+/* --- Inline Context, Fusion & Post-processing Helpers --- */
 static inline void q_ctx_init_stream(q_ctx_t *ctx, void *file_handle, q_read_fn read_fn,
                                      uint8_t *tile_buf, uint32_t tile_size) {
     ctx->file_handle   = file_handle;
@@ -126,6 +139,16 @@ static inline void q_ctx_init_ram(q_ctx_t *ctx, const uint8_t *model_base) {
     ctx->tile_buf      = NULL;
     ctx->tile_buf_size = 0;
     ctx->direct_base   = model_base;
+}
+
+static inline void q_tensor_set_clamp(q_tensor_t *t, int8_t min_val, int8_t max_val) {
+    t->act_min = min_val;
+    t->act_max = max_val;
+}
+
+static inline void q_tensor_set_relu(q_tensor_t *t, int8_t zp) {
+    t->act_min = zp;
+    t->act_max = 127;
 }
 
 static inline int q_argmax_i8(const int8_t *v, int len) {

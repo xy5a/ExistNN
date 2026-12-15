@@ -9,34 +9,30 @@ static int8_t  g_arena_a[8192]                 __attribute__((aligned(8)));
 static int8_t  g_arena_b[8192]                 __attribute__((aligned(8)));
 static uint8_t g_tile_buf[8192]                __attribute__((aligned(8)));
 static uint8_t g_model_ram[66560]              __attribute__((aligned(8)));
-static int8_t  g_relu_lut[256];
 
 static const char *const k_layer_names[7] = { "C1", "P1", "C2", "P2", "FC1", "FC2", "FC3" };
 
 static void run_lenet_timed(q_ctx_t *ctx, const q_tensor_t *t, uint32_t us[7]) {
     uint32_t t0, t1;
 
+    /* ReLU is fused into Conv1/Conv2/FC1/FC2 requantization via q_tensor_set_relu() */
     t0 = llapi_get_tick_us();
     q_conv2d_stream(ctx, &t[0], &t[1], g_arena_a, 28, 28, g_arena_b, 1, 2);
-    q_lut_apply(g_arena_b, 28 * 28 * 6, g_relu_lut);
     t1 = llapi_get_tick_us(); if (us) us[0] = t1 - t0; t0 = t1;
 
     q_maxpool2x2_nhwc(g_arena_b, 28, 28, 6, g_arena_a);
     t1 = llapi_get_tick_us(); if (us) us[1] = t1 - t0; t0 = t1;
 
     q_conv2d_stream(ctx, &t[2], &t[3], g_arena_a, 14, 14, g_arena_b, 1, 0);
-    q_lut_apply(g_arena_b, 10 * 10 * 16, g_relu_lut);
     t1 = llapi_get_tick_us(); if (us) us[2] = t1 - t0; t0 = t1;
 
     q_maxpool2x2_nhwc(g_arena_b, 10, 10, 16, g_arena_a);
     t1 = llapi_get_tick_us(); if (us) us[3] = t1 - t0; t0 = t1;
 
     q_linear_stream(ctx, &t[4], &t[5], g_arena_a, g_arena_b);
-    q_lut_apply(g_arena_b, 120, g_relu_lut);
     t1 = llapi_get_tick_us(); if (us) us[4] = t1 - t0; t0 = t1;
 
     q_linear_stream(ctx, &t[6], &t[7], g_arena_b, g_arena_a);
-    q_lut_apply(g_arena_a, 84, g_relu_lut);
     t1 = llapi_get_tick_us(); if (us) us[5] = t1 - t0; t0 = t1;
 
     q_linear_stream(ctx, &t[8], &t[9], g_arena_a, g_arena_b);
@@ -80,7 +76,6 @@ static void app_main(void) {
         llapi_exit();
         return;
     }
-    q_lut_init_relu(g_relu_lut, 0);
 
     uint32_t num_samples = 0;
     ll_fs_read(g_fobj_data, &num_samples, 4);

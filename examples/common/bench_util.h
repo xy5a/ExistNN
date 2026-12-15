@@ -46,6 +46,13 @@ static inline void bench_sb_init(bench_sbuf_t *sb) {
     sb->buf[0] = 0;
 }
 
+static inline void bench_sb_putc(bench_sbuf_t *sb, char c) {
+    if (sb->len < 46) {
+        sb->buf[sb->len++] = c;
+        sb->buf[sb->len] = 0;
+    }
+}
+
 static inline void bench_sb_str(bench_sbuf_t *sb, const char *s) {
     while (*s && sb->len < 46) sb->buf[sb->len++] = *s++;
     sb->buf[sb->len] = 0;
@@ -58,6 +65,15 @@ static inline void bench_sb_u32(bench_sbuf_t *sb, uint32_t u) {
     while (u > 0) { tmp[i++] = (char)('0' + (u % 10u)); u /= 10u; }
     while (i-- && sb->len < 46) sb->buf[sb->len++] = tmp[i];
     sb->buf[sb->len] = 0;
+}
+
+static inline void bench_sb_i32(bench_sbuf_t *sb, int32_t v) {
+    if (v < 0) {
+        bench_sb_putc(sb, '-');
+        bench_sb_u32(sb, (uint32_t)(-(v + 1)) + 1u);
+    } else {
+        bench_sb_u32(sb, (uint32_t)v);
+    }
 }
 
 static inline void bench_lcd_line(int row, const char *s) {
