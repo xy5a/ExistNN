@@ -40,12 +40,14 @@ ExistNN/
 │   ├── lenet_mnist/
 │   │   ├── lenet_existos.c                # HP 39gII / EXPEmulator MNIST LeNet-5 benchmark
 │   │   ├── train_export_lenet.py          # NumPy trainer + per-channel INT8 PTQ -> .enn
-│   │   └── lenet5.enn                     # Verified MNIST LeNet-5 INT8 model (64.7 KB)
+│   │   ├── lenet5.enn                     # Verified MNIST LeNet-5 INT8 model (64.7 KB)
+│   │   └── mnist100.bin                   # 100 real MNIST test samples (78.5 KB)
 │   ├── emnist_letters/
 │   │   ├── emnist_existos.c               # HP 39gII 26-class A-Z (Conv fused ReLU + FC1 SiLU LUT)
 │   │   ├── train_export_emnist.py         # NumPy 26-class CNN trainer + W8A8/W4A8 -> .enn
 │   │   ├── emnist_w8a8.enn                # Verified EMNIST A-Z W8A8 model (226.8 KB)
-│   │   └── emnist_w4a8.enn                # Verified EMNIST A-Z mixed W4A8 model (151.0 KB)
+│   │   ├── emnist_w4a8.enn                # Verified EMNIST A-Z mixed W4A8 model (151.0 KB)
+│   │   └── emnist100.bin                  # 100 shuffled EMNIST A-Z test samples (78.5 KB)
 │   └── chess_ai/
 │       ├── chess_engine.h                 # Zero-malloc pure-C chess engine + NNUE-lite eval
 │       ├── chess_existos.c                # HP 39gII tactical puzzle suite + live LCD chessboard
@@ -53,6 +55,7 @@ ExistNN/
 │       ├── train_export_chess.py          # PeSTO-distilled 768->32->16->1 NNUE-lite trainer
 │       └── chess_nnue.enn                 # Quantized INT8 Chess NNUE-lite model (25.9 KB)
 └── tools/
+    ├── existos_exp.ld                     # Minimal ExistOS EXP1 linker script (ROM/RAM layout)
     ├── export_pytorch.py                  # PyTorch PTQ -> .enn v1 exporter, C header gen & inspector
     ├── profile_expemu.py                  # Unicorn-based per-layer ARM926EJ-S instruction profiler
     └── run_expemu_headless.py             # Headless EXPEmulator runner
@@ -68,12 +71,13 @@ make test-chess
 Runs L1 kernel parity (`q_dot_i8`, `q_dot4_i8`, `q_dot_i4_i8`), activation accuracy tests (`q_relu_i8`, `q_leaky_relu_i8`, zero-float Q16 `Sigmoid`/`Tanh`/`SiLU`/`GELU` LUTs <= 1 LSB vs FP64), streaming vs zero-copy + fused-ReLU parity (`FNV-1a: 0xDE191F18`), and the 6-puzzle Chess AI NNUE-lite verification suite.
 
 ### 2. Cross-Compile ExistOS `.exp` Examples
-Requires `arm-none-eabi-gcc` and an ExistOS application linker script passed via `EXISTOS_LD` (defaults to `../sdk/existos_exp.ld`):
+Requires `arm-none-eabi-gcc` (uses the bundled `tools/existos_exp.ld` by default; override with `EXISTOS_LD=/path/to/custom.ld` if needed):
 ```bash
-make exp-lenet  EXISTOS_LD=/path/to/existos_exp.ld
-make exp-emnist EXISTOS_LD=/path/to/existos_exp.ld
-make exp-chess  EXISTOS_LD=/path/to/existos_exp.ld
+make exp-lenet
+make exp-emnist
+make exp-chess
 ```
+Copy the corresponding `.enn` model and `.bin` test set (e.g., `lenet5.enn` + `mnist100.bin`, or `emnist_w4a8.enn` + `emnist100.bin`) alongside the built `.exp` into the calculator's LittleFS root.
 
 ## HP 39gII Real-Hardware Benchmarks
 

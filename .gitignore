@@ -4,9 +4,6 @@ build/
 *.elf
 *.exp
 
-# Datasets / local test binaries
-*.bin
-
 # Python
 __pycache__/
 *.py[cod]

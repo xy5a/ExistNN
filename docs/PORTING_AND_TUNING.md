@@ -7,9 +7,11 @@ This guide summarizes hardware-verified constraints and tuning practices for run
 ## 1. Build & Linker Setup
 
 - **Toolchain**: `arm-none-eabi-gcc` targeting `-mcpu=arm926ej-s -marm -mfloat-abi=soft -O3`.
-- **Linker Script**: ExistNN does not bundle an ExistOS SDK linker script. Pass your ExistOS application linker script via `EXISTOS_LD`:
+- **Linker Script**: ExistNN bundles a minimal ExistOS `EXP1` linker script at `tools/existos_exp.ld` (used by default). You can override it with your own SDK linker script via `EXISTOS_LD`:
   ```bash
-  make exp-lenet EXISTOS_LD=/path/to/existos_exp.ld
+  make exp-lenet
+  # or with a custom linker script:
+  make exp-lenet EXISTOS_LD=/path/to/custom_exp.ld
   ```
 - **ARMv5TE Assembly**: Enabled automatically whenever `__ARM_ARCH_5TE__` or `__ARM_ARCH_5TEJ__` is defined. To force pure C (e.g., for parity debugging), compile with `-DEXIST_NN_NO_ASM`.
 

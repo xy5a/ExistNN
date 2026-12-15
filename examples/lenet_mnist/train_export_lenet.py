@@ -1,4 +1,7 @@
+import argparse
+import os
 import struct
+import sys
 import time
 import numpy as np
 
@@ -174,8 +177,26 @@ def requant_np(acc, mult, shift, zp=0):
     return np.clip(res, -128, 127).astype(np.int8)
 
 def main():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    ap = argparse.ArgumentParser(description='Train LeNet-5 on MNIST and export ExistNN .enn v1 + mnist100.bin')
+    ap.add_argument('--data', default='mnist.npz',
+                    help='Path to mnist.npz (download from https://storage.googleapis.com/tensorflow/tf-keras-datasets/mnist.npz)')
+    ap.add_argument('--out-dir', default=script_dir,
+                    help='Output directory for lenet5.enn and mnist100.bin (default: script directory)')
+    args = ap.parse_args()
+
+    if not os.path.isfile(args.data):
+        print(
+            f'Error: MNIST dataset not found at {args.data!r}.\n'
+            'Download mnist.npz from:\n'
+            '  https://storage.googleapis.com/tensorflow/tf-keras-datasets/mnist.npz\n'
+            'and pass --data /path/to/mnist.npz.',
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     t0 = time.time()
-    d = np.load('mnist.npz')
+    d = np.load(args.data)
     # Input quantization: uint8 [0..255] -> int8 [0..127] via >> 1, float = int8 / 127.0
     x_train_i8 = (d['x_train'] >> 1).astype(np.int8)
     x_test_i8  = (d['x_test']  >> 1).astype(np.int8)
@@ -323,18 +344,22 @@ def main():
             2, 0, -128, 127,  # Q_DTYPE_I32
             0, 0, 0, 0))
 
+    os.makedirs(args.out_dir, exist_ok=True)
+    enn_path = os.path.join(args.out_dir, 'lenet5.enn')
+    bin_path = os.path.join(args.out_dir, 'mnist100.bin')
+
     buf[dir_start:dir_start + TCOUNT * 32] = b''.join(tensor_metas)
-    with open('rootfs/lenet5.enn', 'wb') as f:
+    with open(enn_path, 'wb') as f:
         f.write(buf)
-    print(f"Exported rootfs/lenet5.enn ({len(buf)} bytes)")
+    print(f"Exported {enn_path} ({len(buf)} bytes)")
 
     # Save 100 real MNIST test samples (100 * (784B image + 1B label) + header)
-    with open('rootfs/mnist100.bin', 'wb') as f:
+    with open(bin_path, 'wb') as f:
         f.write(struct.pack('<I', 100))
         for i in range(100):
             f.write(x_test_i8[i].tobytes())
             f.write(struct.pack('<B', int(y_test[i])))
-    print("Exported rootfs/mnist100.bin (100 real MNIST test images)")
+    print(f"Exported {bin_path} (100 real MNIST test images)")
 
 if __name__ == '__main__':
     main()

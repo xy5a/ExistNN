@@ -1,3 +1,4 @@
+import argparse
 import gzip
 import os
 import struct
@@ -408,12 +409,32 @@ def eval_int8_bitexact(x_q_batch, q_layers, silu_lut, fc1_w4=None):
 
 
 def main():
-    data_dir = sys.argv[1] if len(sys.argv) > 1 else '/Volumes/thinkdrive/existnn/datasets/emnist_letters'
-    out_dir = sys.argv[2] if len(sys.argv) > 2 else '.'
-    dataset_out = sys.argv[3] if len(sys.argv) > 3 else '/Volumes/thinkdrive/existnn/datasets/emnist100.bin'
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    ap = argparse.ArgumentParser(description='Train 26-class EMNIST Letters CNN and export ExistNN W8A8/W4A8 .enn + emnist100.bin')
+    ap.add_argument('--data-dir', default='./data/emnist_letters',
+                    help='Directory containing EMNIST Letters IDX .gz files (from https://biometrics.nist.gov/cs_links/EMNIST/gzip.zip)')
+    ap.add_argument('--out-dir', default=script_dir,
+                    help='Output directory for emnist_w8a8.enn and emnist_w4a8.enn (default: script directory)')
+    ap.add_argument('--dataset-out', default=None,
+                    help='Output path for emnist100.bin (default: <out-dir>/emnist100.bin)')
+    args = ap.parse_args()
+
+    data_dir = args.data_dir
+    out_dir = args.out_dir
+    dataset_out = args.dataset_out or os.path.join(out_dir, 'emnist100.bin')
+
+    req_file = os.path.join(data_dir, 'emnist-letters-train-images-idx3-ubyte.gz')
+    if not os.path.isfile(req_file):
+        print(
+            f'Error: EMNIST Letters IDX files not found in {data_dir!r}.\n'
+            'Download gzip.zip from NIST (https://biometrics.nist.gov/cs_links/EMNIST/gzip.zip),\n'
+            'extract emnist-letters-*-idx*-ubyte.gz, and pass --data-dir /path/to/emnist_letters.',
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     t0 = time.time()
-    x_tr_u8 = load_idx_images(os.path.join(data_dir, 'emnist-letters-train-images-idx3-ubyte.gz'))
+    x_tr_u8 = load_idx_images(req_file)
     y_tr = load_idx_labels(os.path.join(data_dir, 'emnist-letters-train-labels-idx1-ubyte.gz'))
     x_te_u8 = load_idx_images(os.path.join(data_dir, 'emnist-letters-test-images-idx3-ubyte.gz'))
     y_te = load_idx_labels(os.path.join(data_dir, 'emnist-letters-test-labels-idx1-ubyte.gz'))

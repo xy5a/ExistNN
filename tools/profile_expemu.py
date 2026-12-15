@@ -3,11 +3,18 @@ import sys
 import struct
 from collections import defaultdict
 
-expemu_dir = os.environ.get("EXPEMU_DIR", "../emu_test/EXPEmulator/expemu")
+expemu_dir = os.environ.get("EXPEMU_DIR", "")
 if "--expemu" in sys.argv:
     idx = sys.argv.index("--expemu")
     expemu_dir = sys.argv[idx + 1]
     del sys.argv[idx:idx + 2]
+if not expemu_dir or not os.path.isdir(expemu_dir):
+    print(
+        "Error: EXPEmulator path not configured.\n"
+        "Set EXPEMU_DIR=/path/to/EXPEmulator/expemu or pass --expemu /path/to/EXPEmulator/expemu.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 sys.path.insert(0, os.path.abspath(expemu_dir))
 from core import expemu
 import unicorn

@@ -4,7 +4,7 @@ BARE_CC     ?= arm-none-eabi-gcc
 OBJCOPY     ?= arm-none-eabi-objcopy
 SIZE        ?= arm-none-eabi-size
 QEMU        ?= qemu-arm
-EXISTOS_LD  ?= ../sdk/existos_exp.ld
+EXISTOS_LD  ?= tools/existos_exp.ld
 
 CFLAGS_COMMON = -O3 -Wall -Wextra -Iinclude
 ARM9_FLAGS    = -mcpu=arm926ej-s -marm -mfloat-abi=soft
