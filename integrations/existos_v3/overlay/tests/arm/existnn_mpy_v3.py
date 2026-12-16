@@ -262,8 +262,9 @@ def main() -> int:
     assert "V3_MPY_OK" in out, out
 
     ui_used, worker_used = w.finish()
-    # LeNet5(ram=True), Chess(ram=True), AR(ram=True) each acquire/release scratchpad
-    assert stats["acq"] == 3 and stats["rel"] == 3 and not stats["active"], stats
+    # LeNet5(ram=True), LeNet5(ram=False arena), EMNIST(auto-stream arena),
+    # Chess(ram=True), AR(ram=True) each acquire/release the 96 KB scratchpad
+    assert stats["acq"] == 5 and stats["rel"] == 5 and not stats["active"], stats
     assert stats["discard"] > 0, stats
 
     print(f"PASS ExistOS v3 PythonApp + ExistNN v2 E2E!")

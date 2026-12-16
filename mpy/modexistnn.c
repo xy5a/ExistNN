@@ -186,6 +186,7 @@ typedef struct _existnn_model_obj_t {
     uint8_t      *arena_ptr;
     uint32_t      arena_len;
     uint8_t       owns_arena;
+    uint8_t       arena_is_scratch;
 } existnn_model_obj_t;
 
 static void model_release(void *vself) {
@@ -206,11 +207,16 @@ static void model_release(void *vself) {
         self->ops = NULL;
     }
     if (self->owns_arena && self->arena_ptr) {
-        enn_port_free(self->arena_ptr, self->arena_len);
+        if (self->arena_is_scratch) {
+            enn_port_weight_free(self->arena_ptr, self->arena_len, true);
+        } else {
+            enn_port_free(self->arena_ptr, self->arena_len);
+        }
     }
     self->arena_ptr = NULL;
     self->arena_len = 0U;
     self->owns_arena = 0U;
+    self->arena_is_scratch = 0U;
     self->arena_obj = mp_const_none;
 }
 
@@ -333,6 +339,7 @@ static mp_obj_t model_make_new(const mp_obj_type_t *type, size_t n_args, size_t 
     self->arena_ptr = NULL;
     self->arena_len = 0U;
     self->owns_arena = 0U;
+    self->arena_is_scratch = 0U;
 
     if (!backing_open(&self->back, path, try_ram, tile)) {
         mp_raise_OSError(2); /* ENOENT / IO */
@@ -369,14 +376,29 @@ static mp_obj_t model_make_new(const mp_obj_type_t *type, size_t n_args, size_t 
     } else {
         uint32_t need = self->graph.min_arena_bytes;
         if (need == 0U) need = 64U;
-        self->arena_ptr = (uint8_t *)enn_port_malloc(need);
+        /* When weights are Flash-streamed, the physical SRAM scratchpad is idle:
+         * prefer placing the activation arena there for zero ZRAM overhead. */
+        if (!self->back.is_ram) {
+            bool is_sc = false;
+            uint8_t *abuf = (uint8_t *)enn_port_weight_alloc(need, &is_sc);
+            if (abuf != NULL) {
+                self->arena_ptr        = abuf;
+                self->arena_len        = need;
+                self->owns_arena       = 1U;
+                self->arena_is_scratch = is_sc ? 1U : 0U;
+            }
+        }
         if (!self->arena_ptr) {
-            model_release(self);
-            mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("arena OOM"));
+            self->arena_ptr = (uint8_t *)enn_port_malloc(need);
+            if (!self->arena_ptr) {
+                model_release(self);
+                mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("arena OOM"));
+            }
+            self->arena_len        = need;
+            self->owns_arena       = 1U;
+            self->arena_is_scratch = 0U;
         }
         memset(self->arena_ptr, 0, need);
-        self->arena_len  = need;
-        self->owns_arena = 1U;
     }
 
     registry_add(self, model_release);
