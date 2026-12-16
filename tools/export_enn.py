@@ -33,6 +33,7 @@ Q_TENSOR_NONE = 0xFFFF
 Q_SLOT_INPUT  = 0
 Q_SLOT_OUTPUT = 1
 Q_SLOT_STATE  = 2
+Q_SLOT_KV     = 3
 
 Q_OP_NOP        = 0
 Q_OP_CONV2D     = 1
@@ -45,8 +46,11 @@ Q_OP_ADD        = 7
 Q_OP_MUL        = 8
 Q_OP_RMSNORM    = 9
 Q_OP_EMBED      = 10
+Q_OP_ROPE       = 11
+Q_OP_KV_WRITE   = 12
+Q_OP_ATTN       = 13
 
-NON_INPLACE_OPS = {Q_OP_CONV2D, Q_OP_MAXPOOL2X2, Q_OP_LINEAR, Q_OP_EMBED}
+NON_INPLACE_OPS = {Q_OP_CONV2D, Q_OP_MAXPOOL2X2, Q_OP_LINEAR, Q_OP_EMBED, Q_OP_ATTN}
 
 EMNIST_FC1_SILU_SCALE_Q16 = 5680
 
@@ -209,6 +213,7 @@ class ActNode:
     is_input: bool = False
     is_output: bool = False
     is_state: bool = False
+    is_kv: bool = False
     arena_offset: int = -1
 
 
@@ -218,6 +223,7 @@ class OpNode:
     in_node: ActNode
     out_node: ActNode
     aux_node: Optional[ActNode] = None
+    kv_node: Optional[ActNode] = None
     w_tensor: int = Q_TENSOR_NONE
     b_tensor: int = Q_TENSOR_NONE
     p0: int = 0
@@ -234,6 +240,7 @@ class ENN2Graph:
         self.nodes: List[ActNode] = []
         self.ops: List[OpNode] = []
         self.min_arena_bytes: int = 0
+        self.kv_cache_bytes: int = 0
 
     def _new_node(self, name: str, byte_size: int, shape: Tuple[int, int],
                   dtype: int = Q_DTYPE_I8, **flags) -> ActNode:
@@ -267,6 +274,24 @@ class ENN2Graph:
             data=lut_bytes, dims=(256, 1, 1, 1), dtype=Q_DTYPE_I8,
         ))
 
+    def add_rope_table(self, max_seq: int, head_dim: int, theta: float = 10000.0) -> int:
+        if head_dim <= 0 or (head_dim & 1) or head_dim > 128:
+            raise ValueError(f"head_dim must be even and in [2, 128], got {head_dim}")
+        half = head_dim // 2
+        vals = []
+        for pos in range(max_seq):
+            for i in range(half):
+                freq = 1.0 / (theta ** ((2.0 * i) / head_dim))
+                ang = pos * freq
+                c = max(-32767, min(32767, int(round(math.cos(ang) * 32768.0))))
+                s = max(-32767, min(32767, int(round(math.sin(ang) * 32768.0))))
+                vals.append(c)
+                vals.append(s)
+        raw = struct.pack(f"<{len(vals)}h", *vals)
+        return self.add_tensor(TensorEntry(
+            data=raw, dims=(max_seq, head_dim, 1, 1), dtype=Q_DTYPE_I8,
+        ))
+
     # --- Graph Slots ---
     def add_input(self, name: str, shape: Tuple[int, int], byte_size: Optional[int] = None,
                   dtype: int = Q_DTYPE_I8) -> ActNode:
@@ -277,6 +302,10 @@ class ENN2Graph:
                   dtype: int = Q_DTYPE_I8) -> ActNode:
         sz = byte_size if byte_size is not None else (shape[0] * shape[1])
         return self._new_node(name, sz, shape, dtype=dtype, is_state=True)
+
+    def add_kv_cache(self, name: str, max_seq: int, kv_dim: int) -> ActNode:
+        sz = 2 * max_seq * kv_dim
+        return self._new_node(name, sz, (max_seq, kv_dim), dtype=Q_DTYPE_I8, is_kv=True)
 
     def set_output(self, node: ActNode) -> ActNode:
         node.is_output = True
@@ -347,11 +376,48 @@ class ENN2Graph:
         self.ops.append(OpNode(Q_OP_EMBED, tok, out, w_tensor=w_idx, p0=dim, flags=1 if u16_tok else 0))
         return out
 
+    def rope(self, x: ActNode, pos_node: ActNode, rope_tbl_idx: int,
+             n_heads: int, head_dim: int, max_seq: int,
+             split_half: bool = False, inplace: bool = True, name: str = "rope") -> ActNode:
+        out = x if inplace else self._new_node(name, x.byte_size, x.shape)
+        self.ops.append(OpNode(
+            Q_OP_ROPE, x, out, aux_node=pos_node, w_tensor=rope_tbl_idx,
+            p0=n_heads, p1=head_dim, p2=max_seq, flags=1 if split_half else 0,
+        ))
+        return out
+
+    def kv_write(self, val: ActNode, kv_node: ActNode, pos_node: ActNode,
+                 kv_dim: int, max_seq: int, is_v: bool = False) -> None:
+        self.ops.append(OpNode(
+            Q_OP_KV_WRITE, val, val, aux_node=pos_node, kv_node=kv_node,
+            p0=kv_dim, p1=max_seq, flags=1 if is_v else 0,
+        ))
+
+    def attn(self, q: ActNode, kv_node: ActNode, pos_node: ActNode,
+             n_heads: int, n_kv_heads: int, head_dim: int, max_seq: int,
+             qk_mult_q15: int, name: str = "attn") -> ActNode:
+        out = self._new_node(name, n_heads * head_dim, (n_heads * head_dim, 1))
+        self.ops.append(OpNode(
+            Q_OP_ATTN, q, out, aux_node=pos_node, kv_node=kv_node,
+            b_tensor=max_seq, p0=n_heads, p1=((n_kv_heads & 0xFF) << 8) | (head_dim & 0xFF),
+            p2=qk_mult_q15 & 0xFFFF,
+        ))
+        return out
+
     # --- Static Interval-Graph Arena Planner ---
     def plan_arena(self, budget_bytes: Optional[int] = None) -> int:
         if not self.ops:
             self.min_arena_bytes = 0
+            self.kv_cache_bytes = 0
             return 0
+
+        # 0. Place swap-backed Q_SLOT_KV offsets in separate KV buffer (outside 96KB SRAM arena)
+        kv_cursor = 0
+        for n in self.nodes:
+            if n.is_kv:
+                n.arena_offset = kv_cursor
+                kv_cursor = align4(kv_cursor + n.byte_size)
+        self.kv_cache_bytes = kv_cursor
 
         # 1. Pin persistent STATE slots permanently at the start of the arena
         cursor = 0
@@ -366,17 +432,17 @@ class ENN2Graph:
         birth = {}
         last_use = {}
         for n in self.nodes:
-            if n.is_state:
+            if n.is_state or n.is_kv:
                 continue
             if n.is_input:
                 birth[n.node_id] = -1
                 last_use[n.node_id] = -1
         for i, op in enumerate(self.ops):
             for inp in (op.in_node, op.aux_node):
-                if inp is not None and not inp.is_state:
+                if inp is not None and not inp.is_state and not inp.is_kv:
                     last_use[inp.node_id] = max(last_use.get(inp.node_id, i), i)
             out = op.out_node
-            if not out.is_state:
+            if not out.is_state and not out.is_kv:
                 if out.node_id not in birth:
                     birth[out.node_id] = i
                 last_use[out.node_id] = max(last_use.get(out.node_id, i), i)
@@ -384,11 +450,11 @@ class ENN2Graph:
                 if op.op_type in NON_INPLACE_OPS and not op.in_node.is_state:
                     last_use[op.in_node.node_id] = max(last_use.get(op.in_node.node_id, i), i)
         for n in self.nodes:
-            if n.is_output and not n.is_state:
+            if n.is_output and not n.is_state and not n.is_kv:
                 last_use[n.node_id] = n_ops
 
         # 3. Sort live non-state nodes by size descending (first-fit interval coloring)
-        live_nodes = [n for n in self.nodes if (not n.is_state) and (n.node_id in birth)]
+        live_nodes = [n for n in self.nodes if (not n.is_state) and (not n.is_kv) and (n.node_id in birth)]
         live_nodes.sort(key=lambda n: (-n.byte_size, birth[n.node_id]))
 
         placed: List[Tuple[int, int, int, int]] = []  # (start_off, end_off, b_op, e_op)
@@ -428,8 +494,9 @@ class ENN2Graph:
     def export(self, dst_path: pathlib.Path, budget_bytes: Optional[int] = None, verbose: bool = True) -> int:
         self.plan_arena(budget_bytes=budget_bytes)
 
-        # Collect slots in deterministic order: inputs, states, outputs
+        # Collect slots in deterministic order: inputs, states, outputs, kv_caches
         slots: List[Tuple[int, ActNode]] = []
+        kv_slot_idx = {}
         for n in self.nodes:
             if n.is_input:
                 slots.append((Q_SLOT_INPUT, n))
@@ -439,6 +506,10 @@ class ENN2Graph:
         for n in self.nodes:
             if n.is_output:
                 slots.append((Q_SLOT_OUTPUT, n))
+        for n in self.nodes:
+            if n.is_kv:
+                kv_slot_idx[n.node_id] = len(slots)
+                slots.append((Q_SLOT_KV, n))
 
         tcount = len(self.tensors)
         scount = len(slots)
@@ -490,9 +561,10 @@ class ENN2Graph:
         op_bytes = bytearray()
         for op in self.ops:
             aux_off = op.aux_node.arena_offset if op.aux_node is not None else 0
+            w_idx = kv_slot_idx[op.kv_node.node_id] if op.kv_node is not None else op.w_tensor
             op_bytes += struct.pack(
                 "<BBHHHIIIHH",
-                op.op_type, op.flags, op.w_tensor, op.b_tensor, op.p0,
+                op.op_type, op.flags, w_idx, op.b_tensor, op.p0,
                 op.in_node.arena_offset, op.out_node.arena_offset, aux_off,
                 op.p1, op.p2,
             )
@@ -542,12 +614,13 @@ def load_existing_tensors(src_path: pathlib.Path) -> List[TensorEntry]:
 # ============================================================================
 
 DTYPE_NAMES = {Q_DTYPE_I8: "I8", Q_DTYPE_I4: "I4", Q_DTYPE_I32: "I32"}
-SLOT_NAMES = {Q_SLOT_INPUT: "INPUT", Q_SLOT_OUTPUT: "OUTPUT", Q_SLOT_STATE: "STATE"}
+SLOT_NAMES = {Q_SLOT_INPUT: "INPUT", Q_SLOT_OUTPUT: "OUTPUT", Q_SLOT_STATE: "STATE", Q_SLOT_KV: "KV"}
 OP_NAMES = {
     Q_OP_NOP: "NOP", Q_OP_CONV2D: "CONV2D", Q_OP_MAXPOOL2X2: "MAXPOOL2X2",
     Q_OP_LINEAR: "LINEAR", Q_OP_RELU: "RELU", Q_OP_LEAKY_RELU: "LEAKY_RELU",
     Q_OP_LUT: "LUT", Q_OP_ADD: "ADD", Q_OP_MUL: "MUL",
     Q_OP_RMSNORM: "RMSNORM", Q_OP_EMBED: "EMBED",
+    Q_OP_ROPE: "ROPE", Q_OP_KV_WRITE: "KV_WRITE", Q_OP_ATTN: "ATTN",
 }
 
 

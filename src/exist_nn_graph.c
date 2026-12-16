@@ -67,6 +67,14 @@ int q_graph_load(q_ctx_t *ctx, q_graph_t *g,
     g->slot_count      = hdr.slot_count;
     g->op_count        = hdr.op_count;
     g->min_arena_bytes = hdr.min_arena_bytes;
+    g->kv_cache        = NULL;
+    g->kv_cache_bytes  = 0U;
+    for (uint16_t i = 0; i < g->slot_count; ++i) {
+        if (g->slots[i].kind == Q_SLOT_KV) {
+            uint32_t end = g->slots[i].arena_offset + g->slots[i].byte_size;
+            if (end > g->kv_cache_bytes) g->kv_cache_bytes = end;
+        }
+    }
     return Q_OK;
 }
 
@@ -83,14 +91,19 @@ const q_slot_t *q_graph_find_slot(const q_graph_t *g, uint8_t kind, uint16_t ind
 }
 
 void q_graph_reset_states(const q_graph_t *g, uint8_t *arena, uint32_t arena_len) {
-    if (!g || !g->slots || !arena) return;
-    for (uint16_t i = 0; i < g->slot_count; ++i) {
-        const q_slot_t *s = &g->slots[i];
-        if (s->kind == Q_SLOT_STATE &&
-            s->arena_offset <= arena_len &&
-            s->byte_size <= arena_len - s->arena_offset) {
-            memset(arena + s->arena_offset, 0, s->byte_size);
+    if (!g || !g->slots) return;
+    if (arena) {
+        for (uint16_t i = 0; i < g->slot_count; ++i) {
+            const q_slot_t *s = &g->slots[i];
+            if (s->kind == Q_SLOT_STATE &&
+                s->arena_offset <= arena_len &&
+                s->byte_size <= arena_len - s->arena_offset) {
+                memset(arena + s->arena_offset, 0, s->byte_size);
+            }
         }
+    }
+    if (g->kv_cache != NULL && g->kv_cache_bytes > 0U) {
+        memset(g->kv_cache, 0, g->kv_cache_bytes);
     }
 }
 
@@ -190,6 +203,63 @@ int q_graph_run(const q_graph_t *g, uint8_t *arena, uint32_t arena_len,
             uint32_t row_off = tok * dim;
             if (row_off + dim > wt->byte_size) return Q_ERR_ARG;
             int rc = ctx_read_bytes(g->ctx, wt->offset + row_off, out_ptr, dim);
+            if (rc != Q_OK) return rc;
+            break;
+        }
+
+        case Q_OP_ROPE: {
+            if (!wt) return Q_ERR_ARG;
+            uint16_t pos = *(const uint16_t *)(const void *)aux_ptr;
+            uint16_t n_heads = op->p0;
+            uint16_t head_dim = op->p1;
+            uint16_t max_seq = op->p2;
+            if (pos >= max_seq || head_dim == 0U || head_dim > 128U) return Q_ERR_ARG;
+            uint32_t row_bytes = (uint32_t)head_dim * 2U;
+            uint32_t row_off = (uint32_t)pos * row_bytes;
+            if (row_off + row_bytes > wt->byte_size) return Q_ERR_ARG;
+            int16_t cs_row[128];
+            int rc = ctx_read_bytes(g->ctx, wt->offset + row_off, cs_row, row_bytes);
+            if (rc != Q_OK) return rc;
+            q_rope_i8(in_ptr, out_ptr, (int)n_heads, (int)head_dim, cs_row, op->flags);
+            break;
+        }
+
+        case Q_OP_KV_WRITE: {
+            if (!g->kv_cache || op->w_tensor >= g->slot_count) return Q_ERR_ARG;
+            const q_slot_t *kv_s = &g->slots[op->w_tensor];
+            if (kv_s->kind != Q_SLOT_KV) return Q_ERR_ARG;
+            uint16_t pos = *(const uint16_t *)(const void *)aux_ptr;
+            uint32_t kv_dim = (uint32_t)op->p0;
+            uint32_t max_seq = (uint32_t)op->p1;
+            if (pos >= max_seq) return Q_ERR_ARG;
+            uint32_t half_sz = max_seq * kv_dim;
+            uint32_t rel = ((op->flags & 1U) ? half_sz : 0U) + (uint32_t)pos * kv_dim;
+            if (rel + kv_dim > kv_s->byte_size ||
+                kv_s->arena_offset + rel + kv_dim > g->kv_cache_bytes) {
+                return Q_ERR_BUF;
+            }
+            memcpy(g->kv_cache + kv_s->arena_offset + rel, in_ptr, kv_dim);
+            break;
+        }
+
+        case Q_OP_ATTN: {
+            if (!g->kv_cache || op->w_tensor >= g->slot_count) return Q_ERR_ARG;
+            const q_slot_t *kv_s = &g->slots[op->w_tensor];
+            if (kv_s->kind != Q_SLOT_KV) return Q_ERR_ARG;
+            uint16_t pos = *(const uint16_t *)(const void *)aux_ptr;
+            int n_heads    = (int)op->p0;
+            int n_kv_heads = (int)((op->p1 >> 8) & 0xFFU);
+            int head_dim   = (int)(op->p1 & 0xFFU);
+            uint32_t max_seq = (uint32_t)op->b_tensor;
+            uint32_t kv_dim  = (uint32_t)(n_kv_heads * head_dim);
+            uint32_t half_sz = max_seq * kv_dim;
+            if (pos >= max_seq || kv_s->arena_offset + 2U * half_sz > g->kv_cache_bytes) {
+                return Q_ERR_BUF;
+            }
+            const int8_t *k_cache = (const int8_t *)(g->kv_cache + kv_s->arena_offset);
+            const int8_t *v_cache = k_cache + half_sz;
+            int rc = q_attn_kv_i8(in_ptr, k_cache, v_cache, out_ptr,
+                                  (int)pos, n_heads, n_kv_heads, head_dim, op->p2);
             if (rc != Q_OK) return rc;
             break;
         }

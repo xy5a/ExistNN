@@ -38,9 +38,9 @@
 #include "exist_nn_graph.h"
 #include "existnn_port.h"
 
-#define EXISTNN_MPY_MAX_TENSORS  48U
-#define EXISTNN_MPY_MAX_SLOTS    16U
-#define EXISTNN_MPY_MAX_OPS      64U
+#define EXISTNN_MPY_MAX_TENSORS 192U
+#define EXISTNN_MPY_MAX_SLOTS    32U
+#define EXISTNN_MPY_MAX_OPS     256U
 #define EXISTNN_MPY_MAX_HANDLES   8U
 
 enum {
@@ -185,6 +185,8 @@ typedef struct _existnn_model_obj_t {
     mp_obj_t      arena_obj;    /* keeps user bytearray alive across GC */
     uint8_t      *arena_ptr;
     uint32_t      arena_len;
+    uint8_t      *kv_ptr;
+    uint32_t      kv_len;
     uint8_t       owns_arena;
     uint8_t       arena_is_scratch;
 } existnn_model_obj_t;
@@ -205,6 +207,12 @@ static void model_release(void *vself) {
     if (self->ops) {
         enn_port_free(self->ops, EXISTNN_MPY_MAX_OPS * sizeof(q_op_t));
         self->ops = NULL;
+    }
+    if (self->kv_ptr) {
+        enn_port_free(self->kv_ptr, self->kv_len);
+        self->kv_ptr = NULL;
+        self->kv_len = 0U;
+        self->graph.kv_cache = NULL;
     }
     if (self->owns_arena && self->arena_ptr) {
         if (self->arena_is_scratch) {
@@ -338,6 +346,8 @@ static mp_obj_t model_make_new(const mp_obj_type_t *type, size_t n_args, size_t 
     self->arena_obj = mp_const_none;
     self->arena_ptr = NULL;
     self->arena_len = 0U;
+    self->kv_ptr = NULL;
+    self->kv_len = 0U;
     self->owns_arena = 0U;
     self->arena_is_scratch = 0U;
 
@@ -362,6 +372,10 @@ static mp_obj_t model_make_new(const mp_obj_type_t *type, size_t n_args, size_t 
         mp_raise_ValueError(MP_ERROR_TEXT("invalid ENN2 model"));
     }
 
+    uint32_t arena_need = self->graph.min_arena_bytes;
+    if (arena_need == 0U) arena_need = 64U;
+    arena_need = (arena_need + 3U) & ~3U;
+
     if (args[ARG_arena].u_obj != mp_const_none) {
         mp_buffer_info_t abuf;
         mp_get_buffer_raise(args[ARG_arena].u_obj, &abuf, MP_BUFFER_RW);
@@ -374,31 +388,63 @@ static mp_obj_t model_make_new(const mp_obj_type_t *type, size_t n_args, size_t 
         self->arena_len  = (uint32_t)abuf.len;
         self->owns_arena = 0U;
     } else {
-        uint32_t need = self->graph.min_arena_bytes;
-        if (need == 0U) need = 64U;
-        /* When weights are Flash-streamed, the physical SRAM scratchpad is idle:
-         * prefer placing the activation arena there for zero ZRAM overhead. */
-        if (!self->back.is_ram) {
-            bool is_sc = false;
-            uint8_t *abuf = (uint8_t *)enn_port_weight_alloc(need, &is_sc);
-            if (abuf != NULL) {
-                self->arena_ptr        = abuf;
-                self->arena_len        = need;
-                self->owns_arena       = 1U;
-                self->arena_is_scratch = is_sc ? 1U : 0U;
+        /* When weights are Flash-streamed, the 96 KB physical SRAM scratchpad is idle:
+         * 1) If arena + kv_cache fits in physical SRAM scratchpad, pack both there (zero ZRAM).
+         * 2) Otherwise, keep hot arena in physical SRAM and spill kv_cache to ZRAM/swap malloc. */
+        if (!self->back.is_ram && self->graph.kv_cache_bytes > 0U) {
+            uint32_t total = arena_need + self->graph.kv_cache_bytes;
+            if (total >= arena_need) {
+                bool is_sc = false;
+                uint8_t *comb = (uint8_t *)enn_port_weight_alloc(total, &is_sc);
+                if (comb != NULL) {
+                    if (is_sc) {
+                        self->arena_ptr        = comb;
+                        self->arena_len        = arena_need;
+                        self->owns_arena       = 1U;
+                        self->arena_is_scratch = 1U;
+                        self->graph.kv_cache   = comb + arena_need;
+                        /* kv_ptr stays NULL: scratchpad release frees both arena and kv_cache */
+                        memset(comb, 0, total);
+                    } else {
+                        enn_port_weight_free(comb, total, false);
+                    }
+                }
             }
         }
         if (!self->arena_ptr) {
-            self->arena_ptr = (uint8_t *)enn_port_malloc(need);
-            if (!self->arena_ptr) {
-                model_release(self);
-                mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("arena OOM"));
+            if (!self->back.is_ram) {
+                bool is_sc = false;
+                uint8_t *abuf = (uint8_t *)enn_port_weight_alloc(arena_need, &is_sc);
+                if (abuf != NULL) {
+                    self->arena_ptr        = abuf;
+                    self->arena_len        = arena_need;
+                    self->owns_arena       = 1U;
+                    self->arena_is_scratch = is_sc ? 1U : 0U;
+                }
             }
-            self->arena_len        = need;
-            self->owns_arena       = 1U;
-            self->arena_is_scratch = 0U;
+            if (!self->arena_ptr) {
+                self->arena_ptr = (uint8_t *)enn_port_malloc(arena_need);
+                if (!self->arena_ptr) {
+                    model_release(self);
+                    mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("arena OOM"));
+                }
+                self->arena_len        = arena_need;
+                self->owns_arena       = 1U;
+                self->arena_is_scratch = 0U;
+            }
+            memset(self->arena_ptr, 0, arena_need);
         }
-        memset(self->arena_ptr, 0, need);
+    }
+
+    if (self->graph.kv_cache_bytes > 0U && self->graph.kv_cache == NULL) {
+        self->kv_ptr = (uint8_t *)enn_port_malloc(self->graph.kv_cache_bytes);
+        if (!self->kv_ptr) {
+            model_release(self);
+            mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("kv cache OOM"));
+        }
+        memset(self->kv_ptr, 0, self->graph.kv_cache_bytes);
+        self->kv_len = self->graph.kv_cache_bytes;
+        self->graph.kv_cache = self->kv_ptr;
     }
 
     registry_add(self, model_release);

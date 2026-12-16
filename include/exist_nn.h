@@ -120,6 +120,11 @@ void q_lut_init_gelu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
 void q_add_i8(const int8_t *a, const int8_t *b, int8_t *out, int len, int rshift);
 void q_mul_i8(const int8_t *a, const int8_t *b, int8_t *out, int len, int rshift);
 void q_rmsnorm_i8(const int8_t *x, const int8_t *gamma, int8_t *out, int len);
+void q_rope_i8(const int8_t *in, int8_t *out, int n_heads, int head_dim,
+               const int16_t *cos_sin_row, uint8_t flags);
+int  q_attn_kv_i8(const int8_t *q, const int8_t *k_cache, const int8_t *v_cache,
+                  int8_t *out, int pos, int n_heads, int n_kv_heads, int head_dim,
+                  uint16_t qk_mult_q15);
 int  q_argmax_mask_i8(const int8_t *v, int len, const uint8_t *bitmask, int bitmask_bytes);
 int  q_topk_i8(const int8_t *v, int len, int k,
                const uint8_t *bitmask, int bitmask_bytes,

@@ -29,11 +29,12 @@ extern "C" {
 
 #define Q_TENSOR_NONE 0xFFFFU
 
-/* Slot kinds for Model.input(i) / Model.output(i) / Model.state(i) */
+/* Slot kinds for Model.input(i) / Model.output(i) / Model.state(i) / swap KV */
 typedef enum {
     Q_SLOT_INPUT  = 0,
     Q_SLOT_OUTPUT = 1,
-    Q_SLOT_STATE  = 2
+    Q_SLOT_STATE  = 2,
+    Q_SLOT_KV     = 3   /* Swap-backed KV cache slot (allocated outside 96KB SRAM arena) */
 } q_slot_kind_t;
 
 /* Static graph opcodes */
@@ -48,7 +49,10 @@ typedef enum {
     Q_OP_ADD        = 7,  /* in_off=a, aux_off=b, out_off=out, p0=len, p1=rshift */
     Q_OP_MUL        = 8,  /* in_off=a, aux_off=b, out_off=out, p0=len, p1=rshift */
     Q_OP_RMSNORM    = 9,  /* w_tensor=opt gamma (or Q_TENSOR_NONE), in_off, out_off, p0=len */
-    Q_OP_EMBED      = 10  /* w_tensor=[vocab, dim], in_off=u8/u16 token_id, out_off, p0=dim */
+    Q_OP_EMBED      = 10, /* w_tensor=[vocab, dim], in_off=u8/u16 token_id, out_off, p0=dim */
+    Q_OP_ROPE       = 11, /* w_tensor=cos_sin Q15[max_seq,hd], in_off, out_off, aux_off=u16 pos, p0=n_heads, p1=hd, p2=max_seq, flags&1=split_half */
+    Q_OP_KV_WRITE   = 12, /* w_tensor=kv_slot_idx, in_off=k_or_v, aux_off=u16 pos, p0=kv_dim, p1=max_seq, flags&1=is_v */
+    Q_OP_ATTN       = 13  /* w_tensor=kv_slot_idx, b_tensor=max_seq, in_off=q, out_off=out, aux_off=u16 pos, p0=n_heads, p1=(n_kv_heads<<8)|hd, p2=qk_mult_q15 */
 } q_op_type_t;
 
 /* 16-byte ENN2 header (unified with q_file_header_t) */
@@ -94,6 +98,8 @@ typedef struct {
     uint16_t     slot_count;
     uint16_t     op_count;
     uint32_t     min_arena_bytes;
+    uint8_t     *kv_cache;
+    uint32_t     kv_cache_bytes;
 } q_graph_t;
 
 /* --- Graph Loader & Executor --- */

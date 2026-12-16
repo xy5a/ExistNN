@@ -308,12 +308,10 @@ void q_lut_init_relu(int8_t lut[256], int8_t zp) {
     }
 }
 
-/* Pure-integer Q16.16 sigmoid(x) via range-reduced exp(-x) Taylor series (zero-float, zero-libm) */
-static int32_t q_sigmoid_q16(int32_t x_q16) {
-    if (x_q16 >= 655360)  return 65536; /* x >= +10.0 */
-    if (x_q16 <= -655360) return 0;     /* x <= -10.0 */
-    if (x_q16 < 0) return 65536 - q_sigmoid_q16(-x_q16);
-
+/* Pure-integer Q16.16 exp(-x) for x >= 0 via ln(2) range reduction + 5-term Taylor */
+static int32_t q_exp_neg_q16(int32_t x_q16) {
+    if (x_q16 <= 0) return 65536;
+    if (x_q16 >= 655360) return 0; /* exp(-10.0) ~ 4.5e-5 */
     const int32_t ln2_q16 = 45426; /* round(ln(2) * 65536) */
     int32_t k = x_q16 / ln2_q16;
     int32_t r = x_q16 - k * ln2_q16; /* r in [0, ln(2)) */
@@ -324,8 +322,16 @@ static int32_t q_sigmoid_q16(int32_t x_q16) {
     int32_t r5 = (int32_t)(((int64_t)r4 * r) >> 16);
     int32_t exp_neg_r = 65536 - r + (r2 >> 1) - (r3 / 6) + (r4 / 24) - (r5 / 120);
     if (exp_neg_r < 0) exp_neg_r = 0;
+    return (k > 0) ? ((exp_neg_r + (1 << (k - 1))) >> k) : exp_neg_r;
+}
 
-    int32_t exp_neg_x = (k > 0) ? ((exp_neg_r + (1 << (k - 1))) >> k) : exp_neg_r;
+/* Pure-integer Q16.16 sigmoid(x) via range-reduced exp(-x) Taylor series (zero-float, zero-libm) */
+static int32_t q_sigmoid_q16(int32_t x_q16) {
+    if (x_q16 >= 655360)  return 65536; /* x >= +10.0 */
+    if (x_q16 <= -655360) return 0;     /* x <= -10.0 */
+    if (x_q16 < 0) return 65536 - q_sigmoid_q16(-x_q16);
+
+    int32_t exp_neg_x = q_exp_neg_q16(x_q16);
     uint32_t denom = (uint32_t)(65536 + exp_neg_x);
     return (int32_t)((((uint64_t)65536ULL * 65536ULL) + (denom >> 1)) / denom);
 }
@@ -451,6 +457,89 @@ void q_rmsnorm_i8(const int8_t *x, const int8_t *gamma, int8_t *out, int len) {
         }
         out[i] = q_clamp_i8(y);
     }
+}
+
+void q_rope_i8(const int8_t *in, int8_t *out, int n_heads, int head_dim,
+               const int16_t *cos_sin_row, uint8_t flags) {
+    if (!in || !out || !cos_sin_row || n_heads <= 0 || head_dim <= 0 || (head_dim & 1)) return;
+    int half = head_dim >> 1;
+    int split_half = (flags & 1U) != 0U;
+    for (int h = 0; h < n_heads; ++h) {
+        const int8_t *ih = in  + h * head_dim;
+        int8_t       *oh = out + h * head_dim;
+        for (int i = 0; i < half; ++i) {
+            int idx0 = split_half ? i : (2 * i);
+            int idx1 = split_half ? (i + half) : (2 * i + 1);
+            int32_t x0 = (int32_t)ih[idx0];
+            int32_t x1 = (int32_t)ih[idx1];
+            int32_t c  = (int32_t)cos_sin_row[2 * i + 0];
+            int32_t s  = (int32_t)cos_sin_row[2 * i + 1];
+            int32_t y0 = (x0 * c - x1 * s + 16384) >> 15;
+            int32_t y1 = (x0 * s + x1 * c + 16384) >> 15;
+            oh[idx0] = q_clamp_i8(y0);
+            oh[idx1] = q_clamp_i8(y1);
+        }
+    }
+}
+
+#ifndef EXISTNN_ATTN_MAX_SEQ
+#define EXISTNN_ATTN_MAX_SEQ 512
+#endif
+
+int q_attn_kv_i8(const int8_t *q, const int8_t *k_cache, const int8_t *v_cache,
+                 int8_t *out, int pos, int n_heads, int n_kv_heads, int head_dim,
+                 uint16_t qk_mult_q15) {
+    if (!q || !k_cache || !v_cache || !out) return Q_ERR_ARG;
+    if (pos < 0 || pos >= EXISTNN_ATTN_MAX_SEQ) return Q_ERR_ARG;
+    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || (n_heads % n_kv_heads) != 0) {
+        return Q_ERR_ARG;
+    }
+
+    int T = pos + 1;
+    int kv_mul = n_heads / n_kv_heads;
+    int kv_dim = n_kv_heads * head_dim;
+    int16_t  scores_q8[EXISTNN_ATTN_MAX_SEQ];
+    uint16_t probs_q15[EXISTNN_ATTN_MAX_SEQ];
+
+    for (int h = 0; h < n_heads; ++h) {
+        const int8_t *qh = q + h * head_dim;
+        int kv_h = h / kv_mul;
+        int kv_off = kv_h * head_dim;
+        int8_t *oh = out + h * head_dim;
+
+        int32_t max_sc = -0x7FFFFFFF;
+        for (int t = 0; t < T; ++t) {
+            const int8_t *kt = k_cache + t * kv_dim + kv_off;
+            int32_t dot = q_dot_i8(qh, kt, head_dim);
+            int32_t sc = (int32_t)(((int64_t)dot * (int64_t)qk_mult_q15 + 16384LL) >> 15);
+            if (sc > 32767) sc = 32767;
+            if (sc < -32768) sc = -32768;
+            scores_q8[t] = (int16_t)sc;
+            if (sc > max_sc) max_sc = sc;
+        }
+
+        uint32_t sum_w = 0U;
+        for (int t = 0; t < T; ++t) {
+            int32_t diff_q8 = max_sc - (int32_t)scores_q8[t]; /* >= 0 */
+            int32_t w_q16 = q_exp_neg_q16(diff_q8 << 8);
+            uint16_t w_q12 = (uint16_t)(w_q16 >> 4);
+            probs_q15[t] = w_q12;
+            sum_w += (uint32_t)w_q12;
+        }
+        if (sum_w == 0U) sum_w = 1U;
+        for (int t = 0; t < T; ++t) {
+            probs_q15[t] = (uint16_t)(((uint32_t)probs_q15[t] * 32768U + (sum_w >> 1)) / sum_w);
+        }
+
+        for (int d = 0; d < head_dim; ++d) {
+            int32_t acc = 0;
+            for (int t = 0; t < T; ++t) {
+                acc += (int32_t)probs_q15[t] * (int32_t)v_cache[t * kv_dim + kv_off + d];
+            }
+            oh[d] = q_clamp_i8((acc + 16384) >> 15);
+        }
+    }
+    return Q_OK;
 }
 
 static inline int q_mask_bit_allowed(const uint8_t *bitmask, int bitmask_bytes, int idx) {
