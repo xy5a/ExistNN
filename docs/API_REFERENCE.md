@@ -1,132 +1,234 @@
 # ExistNN API Reference
 
-ExistNN exposes two headers in `include/`:
-1. **`exist_nn.h`** — Core platform-agnostic inference engine (required).
-2. **`exist_nn_existos.h`** — Optional ExistOS system bindings, Flash-streaming adapter, DVFS tuning, and bare-metal CRT.
+ExistNN is split into four clean layers:
+
+1. **Core Kernels & `.enn` Parser (`include/exist_nn.h`)** — Zero-malloc, C99 fixed-point kernels and binary tensor loader.
+2. **Static Graph Executor (`include/exist_nn_graph.h`)** — Zero-malloc `ENN2` bytecode graph loader and runner.
+3. **Platform Abstraction (`port/existnn_port.h`, `port/exist_nn_existos.h`)** — OS-specific file I/O, physical SRAM allocation, and timing.
+4. **MicroPython Binding (`mpy/modexistnn.c`)** — Portable `existnn` module (`Model`, `Pack`, `F`) shared across ExistOS v2, ExistOS v3, and PC hosts.
 
 ---
 
-## 1. Core Engine (`include/exist_nn.h`)
+## 1. Core Header (`include/exist_nn.h`)
 
-### Return Codes
+### Error Codes & Data Types
+
 | Constant | Value | Meaning |
 | :--- | :---: | :--- |
-| `Q_OK` | `0` | Operation succeeded |
-| `Q_ERR_MAGIC` | `-1` | Invalid `.enn` magic bytes or unsupported version |
-| `Q_ERR_IO` | `-2` | Streaming `read_weights` callback returned non-zero |
-| `Q_ERR_BUF` | `-3` | Tile buffer or caller array is too small for one row/block |
-| `Q_ERR_ARG` | `-4` | Invalid argument (NULL pointer, bad dtype, or unsupported dimensions) |
+| `Q_OK` | `0` | Success |
+| `Q_ERR_MAGIC` | `-1` | Invalid `.enn` magic (`ENN2`) or unsupported version |
+| `Q_ERR_IO` | `-2` | Streaming read callback failed or truncated |
+| `Q_ERR_BUF` | `-3` | Caller-provided buffer/arena or tile buffer too small |
+| `Q_ERR_ARG` | `-4` | Invalid argument (null pointer, unsupported dtype/layout) |
 
-### Data Types & Context
+| Enum (`q_dtype_t`) | Value | Description |
+| :--- | :---: | :--- |
+| `Q_DTYPE_I8` | `0` | W8A8: per-tensor or per-channel `int8_t` weights |
+| `Q_DTYPE_I4` | `1` | W4A8: block-interleaved 4-bit weights (`q_block_i4_t`, 20 B / 32 weights) |
+| `Q_DTYPE_I32` | `2` | `int32_t` bias vector |
+
+### Core Structs
+
+- `q_quant_t`: `{ int32_t mult; int8_t shift; int8_t zp; uint16_t group_size; }`
+- `q_block_i4_t`: `{ int16_t scale_q15; int8_t zp; uint8_t reserved; uint8_t qs[16]; }`
+- `q_file_header_t`: 16-byte little-endian `ENN2` header (`magic[4]`, `version`, `tensor_count`, `op_count`, `slot_count`, `min_arena_bytes`).
+- `q_tensor_t`: 32-byte pointer-free tensor metadata (`offset`, `byte_size`, `qparam_offset`, `dims[4]`, `dtype`, `per_channel`, `act_min`, `act_max`, `quant`).
+- `q_ctx_t`: Zero-malloc execution context supporting either Flash-streaming (`read_weights` + `tile_buf`) or zero-copy RAM/VROM (`direct_base != NULL`).
+
+### Context & Fusion Helpers (Inline)
 
 ```c
-typedef enum {
-    Q_DTYPE_I8  = 0,  /* W8A8: per-tensor or per-channel signed 8-bit weights */
-    Q_DTYPE_I4  = 1,  /* W4A8: block-interleaved grouped 4-bit weights (group_size=32) */
-    Q_DTYPE_I32 = 2   /* Signed 32-bit bias vector */
-} q_dtype_t;
-
-typedef int (*q_read_fn)(void *file_handle, uint32_t offset, void *dst, uint32_t size);
-
-typedef struct {
-    void          *file_handle;
-    q_read_fn      read_weights;
-    uint8_t       *tile_buf;
-    uint32_t       tile_buf_size;
-    const uint8_t *direct_base;  /* Non-NULL enables zero-copy direct pointer access */
-} q_ctx_t;
+void q_ctx_init_stream(q_ctx_t *ctx, void *file_handle, q_read_fn read_fn,
+                       uint8_t *tile_buf, uint32_t tile_size);
+void q_ctx_init_ram(q_ctx_t *ctx, const uint8_t *model_base);
+void q_tensor_set_clamp(q_tensor_t *t, int8_t min_val, int8_t max_val);
+void q_tensor_set_relu(q_tensor_t *t, int8_t zp);
+int  q_argmax_i8(const int8_t *v, int len);
 ```
 
-#### Context Initialization Helpers
-- **`void q_ctx_init_stream(q_ctx_t *ctx, void *file_handle, q_read_fn read_fn, uint8_t *tile_buf, uint32_t tile_size)`**
-  Initializes `ctx` for tile-buffered streaming (sets `direct_base = NULL`). `tile_buf` should be 4-byte aligned and at least large enough to hold one weight row (8–12 KB recommended for CNNs).
-- **`void q_ctx_init_ram(q_ctx_t *ctx, const uint8_t *model_base)`**
-  Initializes `ctx` for zero-copy execution from a RAM-resident or `mmap`'d `.enn` image. No `read_weights` calls or tile copies occur.
+### L4 `.enn` Parser
+
+```c
+int q_enn_read_header(q_ctx_t *ctx, q_file_header_t *hdr);
+int q_enn_read_tensors(q_ctx_t *ctx, q_tensor_t *tensors,
+                       uint16_t max_tensors, uint16_t *out_count);
+```
+
+### L1 Core Math Kernels
+
+```c
+int32_t q_dot_i8(const int8_t *w, const int8_t *x, int len);
+int32_t q_dot_i8_ref(const int8_t *w, const int8_t *x, int len);
+
+/* 4-row register-tiled W8A8 dot product (ARMv5TE SMLABB fast path on ARM926) */
+void q_dot4_i8(const int8_t *w0, const int8_t *w1,
+               const int8_t *w2, const int8_t *w3,
+               const int8_t *x, int len, int32_t out[4]);
+
+/* W4A8 block-interleaved INT4 x INT8 dot product (1 KB 256-entry nibble LUT) */
+int32_t q_dot_i4_i8(const uint8_t *w_packed, const int8_t *x, int len);
+int32_t q_dot_i4_i8_ref(const uint8_t *w_packed, const int8_t *x, int len);
+
+/* 64-bit rounding requantizer: clamp(round((acc * mult) / 2^shift) + zp, min, max) */
+int8_t q_requant(int32_t acc, int32_t mult, int8_t shift, int8_t zp);
+int8_t q_requant_clamp(int32_t acc, int32_t mult, int8_t shift, int8_t zp,
+                       int8_t min_val, int8_t max_val);
+```
+
+### L2 Activations & Zero-Float LUTs
+
+```c
+void q_relu_i8(int8_t *data, int len, int8_t zp);
+void q_leaky_relu_i8(int8_t *data, int len, int8_t zp, uint8_t neg_shift);
+void q_lut_apply(int8_t *data, int len, const int8_t lut[256]);
+
+/* Pure-integer Q16.16 LUT initializers (zero float, zero libm) */
+void q_lut_init_relu(int8_t lut[256], int8_t zp);
+void q_lut_init_sigmoid(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                        int32_t out_scale_q16, int8_t out_zp);
+void q_lut_init_tanh(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp);
+void q_lut_init_silu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp);
+void q_lut_init_gelu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
+                     int32_t out_scale_q16, int8_t out_zp);
+```
+
+### L2 Elementwise, Normalization, Decoding & Update Kernels
+
+```c
+/* Residual add: out[i] = clamp((a[i] + b[i]) >> rshift, -128, 127) */
+void q_add_i8(const int8_t *a, const int8_t *b, int8_t *out, int len, int rshift);
+
+/* Elementwise gated multiply: out[i] = clamp((a[i] * b[i]) >> rshift, -128, 127) */
+void q_mul_i8(const int8_t *a, const int8_t *b, int8_t *out, int len, int rshift);
+
+/* Integer RMSNorm with optional INT8 gamma scale (Q7) */
+void q_rmsnorm_i8(const int8_t *x, const int8_t *gamma, int8_t *out, int len);
+
+/* Bitmask-filtered argmax / top-k decoding (bitmask == NULL disables masking) */
+int  q_argmax_mask_i8(const int8_t *v, int len,
+                      const uint8_t *bitmask, int bitmask_bytes);
+int  q_topk_i8(const int8_t *v, int len, int k,
+               const uint8_t *bitmask, int bitmask_bytes,
+               int *out_idx, int8_t *out_val);
+
+/* On-device INT8 SGD parameter update: w[i] = clamp(w[i] - (grad[i] >> lr_shift), -128, 127) */
+void q_sgd_step_i8(int8_t *w, const int8_t *grad, int len, uint8_t lr_shift);
+```
+
+### L3 Streaming Layers
+
+All 2D feature maps use **NHWC** layout; Conv2D weights use **OHWI** (`[Out, Kh, Kw, In]`) layout. Output requantization fuses the tensor's `[act_min, act_max]` clamp at zero extra cost.
+
+```c
+int  q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
+                     const int8_t *in, int8_t *out);
+
+int  q_conv2d_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,
+                     const int8_t *in, int in_h, int in_w,
+                     int8_t *out, int stride, int pad);
+
+void q_maxpool2x2_nhwc(const int8_t *in, int in_h, int in_w, int ch, int8_t *out);
+```
 
 ---
 
-### L4: `.enn` Model Parser
+## 2. Static Graph Executor (`include/exist_nn_graph.h`)
 
-- **`int q_enn_read_header(q_ctx_t *ctx, q_file_header_t *hdr)`**
-  Reads and validates the 16-byte `.enn` v1 header (`magic == "ENN1"`, `version == 1`).
-- **`int q_enn_read_tensors(q_ctx_t *ctx, q_tensor_t *tensors, uint16_t max_tensors, uint16_t *out_count)`**
-  Validates the header and reads up to `max_tensors` tensor descriptors into `tensors[]`, writing the actual tensor count to `*out_count`.
+Executes pre-compiled `ENN2` static graphs with caller-owned metadata arrays and a single statically planned activation arena.
 
----
+### Error Codes, Slots & Opcodes
 
-### L1: Core Kernels
+- `Q_ERR_ABORT` (`-5`): Returned by `q_graph_run` when the optional `poll_cb` requests early termination.
+- `Q_TENSOR_NONE` (`0xFFFF`): Sentinel for unused tensor indices (e.g., no bias or no gamma).
+- `q_slot_kind_t`: `Q_SLOT_INPUT (0)`, `Q_SLOT_OUTPUT (1)`, `Q_SLOT_STATE (2)`.
+- `q_op_type_t`: `Q_OP_NOP (0)`, `Q_OP_CONV2D (1)`, `Q_OP_MAXPOOL2X2 (2)`, `Q_OP_LINEAR (3)`, `Q_OP_RELU (4)`, `Q_OP_LEAKY_RELU (5)`, `Q_OP_LUT (6)`, `Q_OP_ADD (7)`, `Q_OP_MUL (8)`, `Q_OP_RMSNORM (9)`, `Q_OP_EMBED (10)`.
 
-- **`int32_t q_dot_i8(const int8_t *w, const int8_t *x, int len)`**
-  Signed 8-bit dot product returning a 32-bit accumulator. Uses ARMv5TE `SMLABB` assembly automatically on ARM926EJ-S unless `EXIST_NN_NO_ASM` is defined.
-- **`int32_t q_dot_i8_ref(const int8_t *w, const int8_t *x, int len)`**
-  Pure-C reference implementation of `q_dot_i8` (for parity testing).
-- **`void q_dot4_i8(const int8_t *w0, const int8_t *w1, const int8_t *w2, const int8_t *w3, const int8_t *x, int len, int32_t out[4])`**
-  4-row register-tiled W8A8 dot product: loads each `x[i]` once and multiplies against 4 weight rows simultaneously, hiding ARM926EJ-S `LDRSB` 2-cycle load-use stalls (~2.56× faster than 4 calls to `q_dot_i8`).
-- **`int32_t q_dot_i4_i8(const uint8_t *w_packed, const int8_t *x, int len)`**
-  W4A8 dot product where each byte in `w_packed` packs two signed 4-bit weights (low nibble = even index, high nibble = odd index). Uses a 1 KB static LUT + ARMv5TE `SMLABB`/`SMLATB`.
-- **`int32_t q_dot_i4_i8_ref(const uint8_t *w_packed, const int8_t *x, int len)`**
-  Pure-C reference implementation of `q_dot_i4_i8`.
-- **`int8_t q_requant(int32_t acc, int32_t mult, int8_t shift, int8_t zp)`**
-  Computes `clamp(round((int64_t)acc * mult / 2^shift) + zp, -128, 127)` using exact 64-bit integer arithmetic.
-- **`int8_t q_requant_clamp(int32_t acc, int32_t mult, int8_t shift, int8_t zp, int8_t act_min, int8_t act_max)`**
-  Same exact 64-bit requantization as `q_requant`, clamped directly to `[act_min, act_max]` (used for zero-overhead fused ReLU/ReLU6).
+### Functions
 
----
+```c
+int q_graph_read_header(q_ctx_t *ctx, q_graph_header_t *hdr);
 
-### L2: Activations, LUT & Post-Processing
+int q_graph_load(q_ctx_t *ctx, q_graph_t *g,
+                 q_tensor_t *t_buf, uint16_t max_t,
+                 q_slot_t   *s_buf, uint16_t max_s,
+                 q_op_t     *op_buf, uint16_t max_op);
 
-- **`void q_tensor_set_clamp(q_tensor_t *w, int8_t act_min, int8_t act_max)`**
-  Sets the fused output clamp `[act_min, act_max]` on weight tensor descriptor `w` (e.g., ReLU6 or custom quantized clip) applied inside `q_conv2d_stream` and `q_linear_stream`.
-- **`void q_tensor_set_relu(q_tensor_t *w, int8_t zp)`**
-  Shorthand for `q_tensor_set_clamp(w, zp, 127)` — fuses ReLU directly into the layer's requantization step with zero extra memory pass.
-- **`void q_relu_i8(int8_t *data, int len, int8_t zp)`**
-  Fast in-place branchless standalone ReLU. Uses a 4-byte SWAR bitmask fast path when `zp == 0` (4 elements per word load/store, zero branches, zero LUT) and predicated compare for general `zp`.
-- **`void q_leaky_relu_i8(int8_t *data, int len, int8_t zp, uint8_t neg_shift)`**
-  Fast in-place shift-based LeakyReLU (`v < zp ? zp + ((v - zp) >> neg_shift) : v`, e.g., `neg_shift = 3` for slope `0.125`). Zero LUT, zero float.
-- **`void q_lut_init_relu(int8_t lut[256], int8_t zp)`**
-  Initializes a 256-byte lookup table mapping every `int8_t` value `< zp` to `zp` (reference LUT example).
-- **`void q_lut_init_sigmoid / q_lut_init_tanh / q_lut_init_silu / q_lut_init_gelu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp, int32_t out_scale_q16, int8_t out_zp)`**
-  Pure-integer (zero-float, zero-`libm`) Q16.16 LUT initializers for `Sigmoid`, `Tanh`, `SiLU/Swish`, and `GELU` (`x * sigmoid(1.702 * x)`), accurate to `<= 1 LSB` across all 256 INT8 values.
-- **`void q_lut_apply(int8_t *data, int len, const int8_t lut[256])`**
-  Applies an arbitrary 256-byte elementwise LUT in-place (4× unrolled to hide ARM926EJ-S `LDRSB` latency).
-- **`int q_argmax_i8(const int8_t *v, int len)`**
-  Returns the index of the maximum `int8_t` element in `v[0..len-1]`.
+const q_slot_t *q_graph_find_slot(const q_graph_t *g, uint8_t kind, uint16_t index);
+
+void q_graph_reset_states(const q_graph_t *g, uint8_t *arena, uint32_t arena_len);
+
+int q_graph_run(const q_graph_t *g, uint8_t *arena, uint32_t arena_len,
+                q_poll_fn poll_cb, void *poll_ctx);
+```
 
 ---
 
-### L3: Streaming Layers
+## 3. Platform Abstraction (`port/`)
 
-All activations use **NHWC** layout (`[H, W, C]`); Conv2D weights use **OHWI** layout (`[Out, KH, KW, In]`).
+### `port/existnn_port.h`
 
-- **`int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b, const int8_t *in, int8_t *out)`**
-  Fully-connected layer (`w->dims = [Out, In, 1, 1]`). Supports both `Q_DTYPE_I8` (using `q_dot4_i8` in 4-row tiles + tail) and `Q_DTYPE_I4` (block-interleaved `q_block_i4_t`, `group_size = 32`). `b` may be `NULL` for bias-free layers. Automatically fuses `[w->act_min, w->act_max]` clamping directly into requantization.
-- **`int q_conv2d_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b, const int8_t *in, int in_h, int in_w, int8_t *out, int stride, int pad)`**
-  2D convolution (`w->dims = [Out, KH, KW, In]`, `Q_DTYPE_I8`). Builds single-pixel `im2col` patches on the stack (with a branchless fast path for interior pixels) and computes 4 output channels at a time via `q_dot4_i8`. Maximum single-pixel patch size is `512` bytes (`KH * KW * In <= 512`). Automatically fuses `[w->act_min, w->act_max]` clamping directly into requantization.
-- **`void q_maxpool2x2_nhwc(const int8_t *in, int in_h, int in_w, int ch, int8_t *out)`**
-  2×2 stride-2 max pooling in NHWC layout (`out_h = in_h / 2`, `out_w = in_w / 2`).
+Implemented per target (`port/existnn_port_v2.c`, `port/existnn_port_v3.c`, or host):
+
+```c
+enn_port_file_t *enn_port_file_open(const char *path, uint32_t *out_size);
+int              enn_port_file_read(void *fh, uint32_t offset, void *dst, uint32_t size);
+void             enn_port_file_close(enn_port_file_t *fh);
+
+void    *enn_port_weight_alloc(uint32_t size, bool *out_is_scratch);
+void     enn_port_weight_free(void *ptr, uint32_t size, bool is_scratch);
+void    *enn_port_malloc(uint32_t size);
+void     enn_port_free(void *ptr, uint32_t size);
+uint32_t enn_port_tick_ms(void);
+```
+
+### `port/exist_nn_existos.h` (ExistOS v2 `.exp` Helper)
+
+Provides ExistOS v2 LLAPI & LittleFS SWI bindings, `EXISTOS_FOBJ_SIZE` (`2560 B`), `existos_perf_max()`, `q_ctx_init_existos_flash()`, and opt-in `-nostdlib` bare-metal CRT (`#define EXIST_NN_EXISTOS_CRT`).
 
 ---
 
-## 2. Optional ExistOS Platform Header (`include/exist_nn_existos.h`)
+## 4. MicroPython Module (`import existnn as enn`)
 
-Include this header only in ExistOS `.exp` targets.
+Implemented in `mpy/modexistnn.c` and shared identically across ExistOS v2 and ExistOS v3.
 
-### Constants & Tuning
-- **`EXISTOS_FOBJ_SIZE` (`2560`)**: Safe static byte size for ExistOS2 LittleFS file objects (real hardware `ll_fs_get_fobj_sz()` reports `2,144 B`).
-- **`void existos_perf_max(void)`**: Locks ExistOS2 DVFS to `Perf=0` (~134 MHz, highest frequency on HP 39gII) and waits 20 ms for clock stabilization.
+### Module Functions & Constants
 
-### ExistNN Flash Adapter
-- **`int q_existos_read_flash(void *fh, uint32_t offset, void *dst, uint32_t size)`**: `q_read_fn` callback backed by `ll_fs_seek` + `ll_fs_read`.
-- **`void q_ctx_init_existos_flash(q_ctx_t *ctx, void *fobj, uint8_t *tile_buf, uint32_t tile_size)`**: Shorthand for `q_ctx_init_stream(ctx, fobj, q_existos_read_flash, tile_buf, tile_size)`.
+- `enn.version()` -> `(0, 2, 0)`
+- `enn.tick_ms()` -> monotonic milliseconds (`int`)
+- `enn.read_file(path, offset=0, size=-1)` -> `bytes`
+- Constants: `DTYPE_I8`, `DTYPE_I4`, `DTYPE_I32`, `LUT_RELU`, `LUT_SIGMOID`, `LUT_TANH`, `LUT_SILU`, `LUT_GELU`
 
-### LLAPI & LittleFS SWI Bindings
-Thin inline ARM `swi` wrappers for ExistOS2:
-- System: `llapi_delay_ms`, `llapi_putc`, `llapi_get_ram_size`, `llapi_get_tick_ms`, `llapi_get_tick_us`, `llapi_disp_clean`, `llapi_disp_put_kstring`, `llapi_set_perf_level`, `llapi_exit`.
-- Filesystem: `ll_fs_get_fobj_sz`, `ll_fs_open`, `ll_fs_close`, `ll_fs_read`, `ll_fs_seek`.
+### `enn.Model(path, *, arena=None, ram=True, tile=4096)`
 
-### Optional Bare-Metal CRT (`#define EXIST_NN_EXISTOS_CRT`)
-Defining `EXIST_NN_EXISTOS_CRT` before `#include "exist_nn_existos.h"` provides:
-- 4× word-aligned `memcpy` and `memset` (~9.7× faster than byte-loop fallbacks under `-nostdlib`).
-- `_start` entry point that initializes `.data`/`.bss` and calls `static void app_main(void)`.
+Static `ENN2` graph runner with zero-copy `memoryview` slot bindings and context-manager (`with`) support:
 
-Omit `EXIST_NN_EXISTOS_CRT` when linking against `newlib` or an external ExistOS SDK runtime.
+- `model.input(i)` / `model.output(i)` / `model.state(i)` -> writable `memoryview` (`'B'`) into the C arena
+- `model.run()` -> executes the compiled graph in C (polls `MICROPY_EVENT_POLL_HOOK` between ops)
+- `model.reset_states()` -> zeroes all `STATE` slots
+- `model.info()` -> `(version, tensor_count, op_count, min_arena_bytes, is_ram)`
+- `model.close()`
+
+### `enn.Pack(path, *, ram=True, tile=4096)`
+
+Low-level tensor pack reader (supports any `.enn` file, with `len(pack)` and `with` support):
+
+- `pack.tensor_info(i)` -> `(dtype, (d0, d1, d2, d3), byte_size)`
+- `pack.linear(w_idx, b_idx, x, out)` (`b_idx` may be `None`)
+- `pack.conv2d(w_idx, b_idx, x, h, w, out, stride=1, pad=0)`
+- `pack.close()`
+
+### `enn.F` (Stateless Fixed-Point Kernels)
+
+- `F.relu(buf, zp=0)`
+- `F.leaky_relu(buf, zp=0, neg_shift=3)`
+- `F.lut_init(kind, lut_buf, in_scale_q16=65536, in_zp=0, out_scale_q16=65536, out_zp=0)`
+- `F.lut(buf, lut_buf)`
+- `F.maxpool2x2(x, h, w, c, out)`
+- `F.add(a, b, out, rshift=0)`
+- `F.mul(a, b, out, rshift=7)`
+- `F.rmsnorm(x, out, gamma=None)`
+- `F.argmax(x, mask=None)` -> `(best_idx, best_val)`
+- `F.topk(x, k, mask=None)` -> `[(idx, val), ...]` (`1 <= k <= 16`)
+- `F.sgd_step(w, grad, lr_shift=3)`

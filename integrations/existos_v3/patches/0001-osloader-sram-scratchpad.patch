@@ -1,0 +1,435 @@
+diff --git a/OSLoader/Config/SystemConfig.h b/OSLoader/Config/SystemConfig.h
+index 48e0ed0..f0ddbc5 100644
+--- a/OSLoader/Config/SystemConfig.h
++++ b/OSLoader/Config/SystemConfig.h
+@@ -125,6 +125,18 @@
+ #define VM_RAM_SEG              (VM_RAM_BASE >> 20)
+ #define VM_RAM_NUM_SEG          (VM_RAM_SIZE / SEG_SIZE)
+ 
++#if SEPARATE_VMM_CACHE && (VROM_PAGE_SIZE == 1024U) && (NUM_CACHEPAGE_VROM > 32U)
++    #define VM_SCRATCH_MAX_PAGES    (((NUM_CACHEPAGE_VROM - 32U) > 96U) ? 96U : (NUM_CACHEPAGE_VROM - 32U))
++    #define VM_SCRATCH_MAX_SIZE     (VM_SCRATCH_MAX_PAGES * VROM_PAGE_SIZE)
++    #define VM_RAM_USABLE_SIZE      (VM_RAM_SIZE - VM_SCRATCH_MAX_SIZE)
++    #define VM_SCRATCH_BASE         (VM_RAM_BASE + VM_RAM_USABLE_SIZE)
++#else
++    #define VM_SCRATCH_MAX_PAGES    (0U)
++    #define VM_SCRATCH_MAX_SIZE     (0U)
++    #define VM_RAM_USABLE_SIZE      (VM_RAM_SIZE)
++    #define VM_SCRATCH_BASE         (VM_RAM_BASE + VM_RAM_SIZE)
++#endif
++
+ #define VM_SYS_ROM_BASE         (0x03000000)
+ #define VM_SYS_ROM_SIZE         (0)
+ #define VM_SYS_ROM_SEG          (VM_SYS_ROM_BASE >> 20)
+diff --git a/OSLoader/LowLevelAPI/llapi.c b/OSLoader/LowLevelAPI/llapi.c
+index 930142a..a5b4136 100644
+--- a/OSLoader/LowLevelAPI/llapi.c
++++ b/OSLoader/LowLevelAPI/llapi.c
+@@ -785,6 +785,31 @@ void __attribute__((target("thumb"))) LLAPI_Task_thumb_entry(void)
+                 break;
+             }
+ 
++            case LL_FAST_SWI_MEM_SCRATCH_ACQUIRE: {
++                if ((currentCall.para1 != 0U) &&
++                    !vmMgr_checkUserRangeValid(currentCall.para1, sizeof(uint32_t), PERM_W)) {
++                    *currentCall.pRet = 0U;
++                    break;
++                }
++                uint32_t granted = 0U;
++                uint32_t va = vmMgr_scratch_acquire(currentCall.para0, &granted);
++                if (currentCall.para1 != 0U) {
++                    memcpy((void *)currentCall.para1, &granted, sizeof(granted));
++                }
++                *currentCall.pRet = va;
++                break;
++            }
++
++            case LL_FAST_SWI_MEM_SCRATCH_RELEASE: {
++                *currentCall.pRet = vmMgr_scratch_release();
++                break;
++            }
++
++            case LL_FAST_SWI_MEM_DISCARD: {
++                *currentCall.pRet = vmMgr_discard_vram_range(currentCall.para0, currentCall.para1);
++                break;
++            }
++
+             case LL_FAST_SWI_PCM_BUFFER_PLAY: {
+                 if (!vmMgr_checkUserRangeValid(currentCall.para0, 16384U, PERM_R)) {
+                     *currentCall.pRet = (uint32_t)-1;
+diff --git a/OSLoader/VmMgr/vmMgr.c b/OSLoader/VmMgr/vmMgr.c
+index 8e35d38..7f4b8ef 100644
+--- a/OSLoader/VmMgr/vmMgr.c
++++ b/OSLoader/VmMgr/vmMgr.c
+@@ -34,9 +34,10 @@
+ 
+ #if SEPARATE_VMM_CACHE
+     #define CACHE_IDX_NONE    (0xFFU)
+-    #define CACHE_FLAG_DIRTY  (1U << 0)
+-    #define CACHE_FLAG_HOT    (1U << 1)
+-    #define CACHE_FLAG_PINNED (1U << 2)
++    #define CACHE_FLAG_DIRTY    (1U << 0)
++    #define CACHE_FLAG_HOT      (1U << 1)
++    #define CACHE_FLAG_PINNED   (1U << 2)
++    #define CACHE_FLAG_BORROWED (1U << 3)
+     #define VROM_PINNED_PAGES (16U * 1024U / VROM_PAGE_SIZE) /* Pin first 16 KB of VM_ROM */
+     #define VROM_L2_SLOTS     (10U) /* 10 x 1 KB exclusive LRU victim + sibling read-ahead cache */
+     #define VRAM_CLOCK_MAX    (8U)  /* Bounded second-chance sweep */
+@@ -91,6 +92,8 @@
+     static uint8_t CachePageVROMTail = CACHE_IDX_NONE;
+     static uint8_t CachePageVRAMHead = CACHE_IDX_NONE;
+     static uint8_t CachePageVRAMTail = CACHE_IDX_NONE;
++    static uint8_t g_scratch_pages = 0U;
++    static uint8_t g_scratch_first_slot = NUM_CACHEPAGE_VROM;
+ 
+     #define CACHEVROM_PAGEn_BASE(n) ((uint32_t)(&CachePageVROM[(uint32_t)(n) * VROM_PAGE_SIZE]))
+     #define CACHEVRAM_PAGEn_BASE(n) ((uint32_t)(&CachePageVRAM[(uint32_t)(n) * VRAM_PAGE_SIZE]))
+@@ -233,6 +236,17 @@ bool vmMgr_checkUserRangeValid(uint32_t addr, uint32_t len, uint32_t perm)
+         return false;
+     }
+ 
++#if SEPARATE_VMM_CACHE
++    if (g_scratch_pages > 0U) {
++        uint32_t scratch_len = (uint32_t)g_scratch_pages * VROM_PAGE_SIZE;
++        if ((addr >= (uint32_t)VM_SCRATCH_BASE) &&
++            ((addr - (uint32_t)VM_SCRATCH_BASE) < scratch_len) &&
++            ((end - (uint32_t)VM_SCRATCH_BASE) < scratch_len)) {
++            return ((perm & ~(uint32_t)(PERM_R | PERM_W)) == 0U);
++        }
++    }
++#endif
++
+ #if (VMRAM_USE_FTL == 0)
+     if ((addr >= (uint32_t)VM_RAM_BASE) &&
+         ((addr - (uint32_t)VM_RAM_BASE) < (uint32_t)VM_RAM_SIZE_NONE_FTL) &&
+@@ -304,6 +318,51 @@ static void lru_move_to_tail_idx(CachePageInfo_t *arr, uint8_t *head, uint8_t *t
+     }
+ }
+ 
++static void lru_unlink_idx(CachePageInfo_t *arr, uint8_t *head, uint8_t *tail, uint8_t idx)
++{
++    if (idx == CACHE_IDX_NONE) {
++        return;
++    }
++    uint8_t prev = arr[idx].prev;
++    uint8_t next = arr[idx].next;
++    if (prev != CACHE_IDX_NONE) {
++        arr[prev].next = next;
++    } else if (*head == idx) {
++        *head = next;
++    }
++    if (next != CACHE_IDX_NONE) {
++        arr[next].prev = prev;
++    } else if (*tail == idx) {
++        *tail = prev;
++    }
++    arr[idx].prev = CACHE_IDX_NONE;
++    arr[idx].next = CACHE_IDX_NONE;
++}
++
++static void lru_push_head_idx(CachePageInfo_t *arr, uint8_t *head, uint8_t *tail, uint8_t idx)
++{
++    if (idx == CACHE_IDX_NONE) {
++        return;
++    }
++    arr[idx].prev = CACHE_IDX_NONE;
++    arr[idx].next = *head;
++    if (*head != CACHE_IDX_NONE) {
++        arr[*head].prev = idx;
++    } else {
++        *tail = idx;
++    }
++    *head = idx;
++}
++
++static void lru_move_to_head_idx(CachePageInfo_t *arr, uint8_t *head, uint8_t *tail, uint8_t idx)
++{
++    if ((idx == CACHE_IDX_NONE) || (idx == *head)) {
++        return;
++    }
++    lru_unlink_idx(arr, head, tail, idx);
++    lru_push_head_idx(arr, head, tail, idx);
++}
++
+ static inline uint8_t vrom_lookup_idx(uint32_t page_va)
+ {
+     if ((page_va >= VM_ROM_BASE) && ((page_va - VM_ROM_BASE) < VM_ROM_SIZE)) {
+@@ -338,7 +397,7 @@ static uint8_t vrom_select_evict_idx(void)
+ {
+     for (uint32_t tries = 0U; tries < NUM_CACHEPAGE_VROM; tries++) {
+         uint8_t cand = lru_pop_head_to_tail_idx(CachePageInfoVROM, &CachePageVROMHead, &CachePageVROMTail);
+-        if ((CachePageInfoVROM[cand].flags & CACHE_FLAG_PINNED) == 0U) {
++        if ((CachePageInfoVROM[cand].flags & (CACHE_FLAG_PINNED | CACHE_FLAG_BORROWED)) == 0U) {
+             return cand;
+         }
+     }
+@@ -773,6 +832,8 @@ void vmMgr_ReleaseAllPage(void)
+ 
+     CachePageVROMHead = 0U;
+     CachePageVROMTail = (uint8_t)(NUM_CACHEPAGE_VROM - 1U);
++    g_scratch_pages = 0U;
++    g_scratch_first_slot = NUM_CACHEPAGE_VROM;
+ 
+     for (uint32_t i = 0U; i < NUM_CACHEPAGE_VRAM; i++) {
+         CachePageInfoVRAM[i].mapToVirtAddr = 0U;
+@@ -799,6 +860,137 @@ void vmMgr_ReleaseAllPage(void)
+     }
+ }
+ 
++uint32_t vmMgr_scratch_acquire(uint32_t req_bytes, uint32_t *out_granted_bytes)
++{
++    if (out_granted_bytes != NULL) {
++        *out_granted_bytes = 0U;
++    }
++#if (VM_SCRATCH_MAX_PAGES == 0U)
++    (void)req_bytes;
++    return 0U;
++#else
++    if (req_bytes == 0U) {
++        return 0U;
++    }
++    uint32_t n_pages = (req_bytes + VROM_PAGE_SIZE - 1U) / VROM_PAGE_SIZE;
++    if (n_pages > VM_SCRATCH_MAX_PAGES) {
++        return 0U;
++    }
++
++    vTaskSuspendAll();
++    if (g_scratch_pages != 0U) {
++        (void)xTaskResumeAll();
++        return 0U;
++    }
++
++    uint8_t first_slot = (uint8_t)(NUM_CACHEPAGE_VROM - n_pages);
++    for (uint32_t k = 0U; k < n_pages; k++) {
++        uint8_t idx = (uint8_t)(first_slot + k);
++        uint32_t old_va = CachePageInfoVROM[idx].mapToVirtAddr;
++        if (old_va != 0U) {
++            vrom_set_idx(old_va, CACHE_IDX_NONE);
++            vm_evict_unmap_va(old_va, true, false, true);
++        }
++        lru_unlink_idx(CachePageInfoVROM, &CachePageVROMHead, &CachePageVROMTail, idx);
++        CachePageInfoVROM[idx].mapToVirtAddr = 0U;
++        CachePageInfoVROM[idx].flags = CACHE_FLAG_BORROWED;
++
++        uint32_t phy_addr = CACHEVROM_PAGEn_BASE(idx);
++        memset(&CachePageVROM[(uint32_t)idx * VROM_PAGE_SIZE], 0, VROM_PAGE_SIZE);
++
++        uint32_t scratch_va = (uint32_t)VM_SCRATCH_BASE + (k * VROM_PAGE_SIZE);
++        mmu_map_page(scratch_va, phy_addr, AP_SYSRW_USRRW, VM_CACHE_ENABLE, VM_BUFFER_ENABLE);
++        mmu_invalidate_dcache(scratch_va, VROM_PAGE_SIZE);
++    }
++    mmu_drain_buffer();
++    g_scratch_pages = (uint8_t)n_pages;
++    g_scratch_first_slot = first_slot;
++    (void)xTaskResumeAll();
++
++    if (out_granted_bytes != NULL) {
++        *out_granted_bytes = n_pages * VROM_PAGE_SIZE;
++    }
++    return (uint32_t)VM_SCRATCH_BASE;
++#endif
++}
++
++uint32_t vmMgr_scratch_release(void)
++{
++#if (VM_SCRATCH_MAX_PAGES == 0U)
++    return 0U;
++#else
++    vTaskSuspendAll();
++    if (g_scratch_pages == 0U) {
++        (void)xTaskResumeAll();
++        return 0U;
++    }
++    uint8_t n_pages = g_scratch_pages;
++    uint8_t first_slot = g_scratch_first_slot;
++    for (uint32_t k = 0U; k < n_pages; k++) {
++        uint32_t scratch_va = (uint32_t)VM_SCRATCH_BASE + (k * VROM_PAGE_SIZE);
++        mmu_clean_invalidated_dcache(scratch_va, VROM_PAGE_SIZE);
++        mmu_drain_buffer();
++        mmu_unmap_page(scratch_va);
++
++        uint8_t idx = (uint8_t)(first_slot + k);
++        CachePageInfoVROM[idx].mapToVirtAddr = 0U;
++        CachePageInfoVROM[idx].flags = 0U;
++        lru_push_head_idx(CachePageInfoVROM, &CachePageVROMHead, &CachePageVROMTail, idx);
++    }
++    g_scratch_pages = 0U;
++    g_scratch_first_slot = NUM_CACHEPAGE_VROM;
++    (void)xTaskResumeAll();
++    return 0U;
++#endif
++}
++
++uint32_t vmMgr_discard_vram_range(uint32_t addr, uint32_t len)
++{
++    if (len == 0U) {
++        return 0U;
++    }
++    uint32_t end = addr + len;
++    if (end < addr) {
++        return 0U;
++    }
++    uint32_t ram_end = (uint32_t)VM_RAM_BASE + (uint32_t)VM_RAM_USABLE_SIZE;
++    if ((addr < (uint32_t)VM_RAM_BASE) || (end > ram_end)) {
++        return 0U;
++    }
++    uint32_t start_pg = (addr + VRAM_PAGE_SIZE - 1U) & ~(uint32_t)(VRAM_PAGE_SIZE - 1U);
++    uint32_t end_pg = end & ~(uint32_t)(VRAM_PAGE_SIZE - 1U);
++    if (start_pg >= end_pg) {
++        return 0U;
++    }
++
++    zram_lock();
++    vTaskSuspendAll();
++    for (uint32_t va = start_pg; va < end_pg; va += VRAM_PAGE_SIZE) {
++        uint8_t idx = vram_lookup_idx(va);
++        if (idx != CACHE_IDX_NONE) {
++            vram_set_idx(va, CACHE_IDX_NONE);
++            mmu_invalidate_dcache(va, VRAM_PAGE_SIZE);
++            mmu_drain_buffer();
++            mmu_unmap_page(va);
++            CachePageInfoVRAM[idx].mapToVirtAddr = 0U;
++            CachePageInfoVRAM[idx].flags = 0U;
++            lru_move_to_head_idx(CachePageInfoVRAM, &CachePageVRAMHead, &CachePageVRAMTail, idx);
++        }
++        uint32_t ind = (va - (uint32_t)VM_RAM_BASE) / VRAM_PAGE_SIZE;
++        if (ind < ZRAM_MAX_PAGES) {
++            void *zptr = zram_slot_ptr(ind);
++            if (zptr != NULL) {
++                tlsf_free(zptr);
++                ZRAMOffset_Tab[ind] = 0U;
++                ZRAMSize_Tab[ind] = 0U;
++            }
++        }
++    }
++    (void)xTaskResumeAll();
++    zram_unlock();
++    return end_pg - start_pg;
++}
++
+ #else
+ 
+ void zram_info(uint32_t *free, uint32_t *total)
+@@ -811,6 +1003,27 @@ void zram_info(uint32_t *free, uint32_t *total)
+     }
+ }
+ 
++uint32_t vmMgr_scratch_acquire(uint32_t req_bytes, uint32_t *out_granted_bytes)
++{
++    (void)req_bytes;
++    if (out_granted_bytes != NULL) {
++        *out_granted_bytes = 0U;
++    }
++    return 0U;
++}
++
++uint32_t vmMgr_scratch_release(void)
++{
++    return 0U;
++}
++
++uint32_t vmMgr_discard_vram_range(uint32_t addr, uint32_t len)
++{
++    (void)addr;
++    (void)len;
++    return 0U;
++}
++
+ static int save_cache_page(CachePageInfo_t *cache_page)
+ {
+     if ((cache_page == NULL) || (!cache_page->dirty) || (cache_page->onPart != MAP_PART_FTL)) {
+@@ -1402,7 +1615,7 @@ void vmMgr_init(void)
+     }
+ 
+ #if (VMRAM_USE_FTL == 1)
+-    if (mapList_AddPartitionMap(MAP_PART_FTL, PERM_R | PERM_W, VM_RAM_BASE, 0U, VM_RAM_SIZE) != 0U) {
++    if (mapList_AddPartitionMap(MAP_PART_FTL, PERM_R | PERM_W, VM_RAM_BASE, 0U, VM_RAM_USABLE_SIZE) != 0U) {
+         VM_ERR("FATAL: Failed to register VM_RAM partition map!\n");
+     }
+ #else
+diff --git a/OSLoader/VmMgr/vmMgr.h b/OSLoader/VmMgr/vmMgr.h
+index 6ffbceb..dee0745 100644
+--- a/OSLoader/VmMgr/vmMgr.h
++++ b/OSLoader/VmMgr/vmMgr.h
+@@ -54,5 +54,8 @@ bool vmMgr_checkUserRangeValid(uint32_t addr, uint32_t len, uint32_t perm);
+ void vmMgr_ReleaseAllPage(void);
+ 
+ void zram_info(uint32_t *free, uint32_t *total);
++uint32_t vmMgr_scratch_acquire(uint32_t req_bytes, uint32_t *out_granted_bytes);
++uint32_t vmMgr_scratch_release(void);
++uint32_t vmMgr_discard_vram_range(uint32_t addr, uint32_t len);
+ 
+ #endif /* __VMMGR_H__ */
+diff --git a/OSLoader/vectors.c b/OSLoader/vectors.c
+index 20049ca..3973d80 100644
+--- a/OSLoader/vectors.c
++++ b/OSLoader/vectors.c
+@@ -188,9 +188,9 @@ void arm_do_swi(uint32_t *pRegFram)
+         case LL_FAST_SWI_MEM_SWAP_SIZE: {
+ #if SEPARATE_VMM_CACHE
+             extern bool mem_swap_enable;
+-            pRegFram[0 + 2] = mem_swap_enable ? (uint32_t)VM_RAM_SIZE : 0U;
++            pRegFram[0 + 2] = mem_swap_enable ? (uint32_t)VM_RAM_USABLE_SIZE : 0U;
+ #else
+-            pRegFram[0 + 2] = (uint32_t)VM_RAM_SIZE;
++            pRegFram[0 + 2] = (uint32_t)VM_RAM_USABLE_SIZE;
+ #endif
+             break;
+         }
+@@ -204,6 +204,14 @@ void arm_do_swi(uint32_t *pRegFram)
+             break;
+         }
+ 
++        case LL_FAST_SWI_MEM_SCRATCH_ACQUIRE:
++        case LL_FAST_SWI_MEM_SCRATCH_RELEASE:
++        case LL_FAST_SWI_MEM_DISCARD:
++            /* Forward to LLAPI_Task (SYS mode, IRQs enabled) so VROM/MMU/ZRAM
++             * mutations and user pointer validation are page-fault safe. */
++            enqueue_llapi_from_swi(SWINum, pRegFram);
++            break;
++
+         case LL_FAST_SWI_PCM_BUFFER_IS_IDLE:
+             pRegFram[0 + 2] = 1U;
+ #ifdef ENABLE_AUIDIOOUT
+diff --git a/System/utils/sys_llapi.c b/System/utils/sys_llapi.c
+index a06372b..772e86e 100644
+--- a/System/utils/sys_llapi.c
++++ b/System/utils/sys_llapi.c
+@@ -92,6 +92,9 @@ DECDEF_LLSWI(uint32_t,     ll_mem_phy_info,             (uint32_t *free, uint32_
+ DECDEF_LLSWI(float,        ll_mem_comprate,             (void)                                  ,LL_FAST_SWI_MEM_COMPRATE               );
+ DECDEF_LLSWI(void,         ll_mem_swap_enable,          (uint32_t enable)                       ,LL_FAST_SWI_MEM_ENABLE_SWAP                );
+ DECDEF_LLSWI(uint32_t,     ll_mem_swap_size,          (void)                                  ,LL_FAST_SWI_MEM_SWAP_SIZE                );
++DECDEF_LLSWI(uint32_t,     ll_mem_scratch_acquire,      (uint32_t req_bytes, uint32_t *out_granted)  ,LL_FAST_SWI_MEM_SCRATCH_ACQUIRE       );
++DECDEF_LLSWI(uint32_t,     ll_mem_scratch_release,      (void)                                       ,LL_FAST_SWI_MEM_SCRATCH_RELEASE       );
++DECDEF_LLSWI(uint32_t,     ll_mem_discard,              (uint32_t vaddr, uint32_t len)               ,LL_FAST_SWI_MEM_DISCARD               );
+ 
+ 
+ #ifdef __cplusplus          
+diff --git a/System/utils/sys_llapi.h b/System/utils/sys_llapi.h
+index 4774b70..d3f65bb 100644
+--- a/System/utils/sys_llapi.h
++++ b/System/utils/sys_llapi.h
+@@ -92,6 +92,9 @@ DECDEF_LLSWI(uint32_t,     ll_mem_phy_info,             (uint32_t *free, uint32_
+ DECDEF_LLSWI(float,        ll_mem_comprate,             (void)                                  ,LL_FAST_SWI_MEM_COMPRATE               );
+ DECDEF_LLSWI(void,         ll_mem_swap_enable,          (uint32_t enable)                       ,LL_FAST_SWI_MEM_ENABLE_SWAP                );
+ DECDEF_LLSWI(uint32_t,     ll_mem_swap_size,          (void)                                  ,LL_FAST_SWI_MEM_SWAP_SIZE                );
++DECDEF_LLSWI(uint32_t,     ll_mem_scratch_acquire,      (uint32_t req_bytes, uint32_t *out_granted)  ,LL_FAST_SWI_MEM_SCRATCH_ACQUIRE       );
++DECDEF_LLSWI(uint32_t,     ll_mem_scratch_release,      (void)                                       ,LL_FAST_SWI_MEM_SCRATCH_RELEASE       );
++DECDEF_LLSWI(uint32_t,     ll_mem_discard,              (uint32_t vaddr, uint32_t len)               ,LL_FAST_SWI_MEM_DISCARD               );
+ 
+ 
+ #ifdef __cplusplus          
+diff --git a/llapi_code.h b/llapi_code.h
+index c56e0a2..97bae75 100644
+--- a/llapi_code.h
++++ b/llapi_code.h
+@@ -90,6 +90,9 @@
+ #define LL_FAST_SWI_MEM_COMPRATE             (LL_FAST_SWI_BASE + 101)
+ #define LL_FAST_SWI_MEM_ENABLE_SWAP          (LL_FAST_SWI_BASE + 102)
+ #define LL_FAST_SWI_MEM_SWAP_SIZE            (LL_FAST_SWI_BASE + 103)
++#define LL_FAST_SWI_MEM_SCRATCH_ACQUIRE      (LL_FAST_SWI_BASE + 104)
++#define LL_FAST_SWI_MEM_SCRATCH_RELEASE      (LL_FAST_SWI_BASE + 105)
++#define LL_FAST_SWI_MEM_DISCARD              (LL_FAST_SWI_BASE + 106)
+ 
+ 
+ 

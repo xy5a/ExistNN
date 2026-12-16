@@ -9,14 +9,14 @@ extern "C" {
 #endif
 
 #define EXIST_NN_VERSION_MAJOR 0
-#define EXIST_NN_VERSION_MINOR 1
+#define EXIST_NN_VERSION_MINOR 2
 #define EXIST_NN_VERSION_PATCH 0
 
 #define ENN_MAGIC_0 'E'
 #define ENN_MAGIC_1 'N'
 #define ENN_MAGIC_2 'N'
-#define ENN_MAGIC_3 '1'
-#define ENN_VERSION 1
+#define ENN_MAGIC_3 '2'
+#define ENN_VERSION 2
 
 #define Q_OK          0
 #define Q_ERR_MAGIC  -1
@@ -46,12 +46,15 @@ typedef struct {
     uint8_t  qs[16];     /* 32 signed 4-bit weights, low nibble = even idx, high = odd */
 } q_block_i4_t;
 
-/* On-disk .enn file header (16 bytes, little-endian) */
+/* On-disk .enn (ENN2) file header (16 bytes, little-endian).
+ * Weight-only packs set op_count=0, slot_count=0, min_arena_bytes=0. */
 typedef struct {
     uint8_t  magic[4];
     uint16_t version;
     uint16_t tensor_count;
-    uint8_t  reserved[8];
+    uint16_t op_count;
+    uint16_t slot_count;
+    uint32_t min_arena_bytes;
 } q_file_header_t;
 
 /* Tensor metadata in .enn directory (no RAM pointers, 4-byte aligned offsets, 32 bytes) */
@@ -112,6 +115,16 @@ void q_lut_init_silu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
                      int32_t out_scale_q16, int8_t out_zp);
 void q_lut_init_gelu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
                      int32_t out_scale_q16, int8_t out_zp);
+
+/* --- L2 Elementwise, Normalization, Decoding & Update Kernels --- */
+void q_add_i8(const int8_t *a, const int8_t *b, int8_t *out, int len, int rshift);
+void q_mul_i8(const int8_t *a, const int8_t *b, int8_t *out, int len, int rshift);
+void q_rmsnorm_i8(const int8_t *x, const int8_t *gamma, int8_t *out, int len);
+int  q_argmax_mask_i8(const int8_t *v, int len, const uint8_t *bitmask, int bitmask_bytes);
+int  q_topk_i8(const int8_t *v, int len, int k,
+               const uint8_t *bitmask, int bitmask_bytes,
+               int *out_idx, int8_t *out_val);
+void q_sgd_step_i8(int8_t *w, const int8_t *grad, int len, uint8_t lr_shift);
 
 /* --- L3 Streaming Layers (NHWC activations, OHWI conv weights) --- */
 int q_linear_stream(q_ctx_t *ctx, const q_tensor_t *w, const q_tensor_t *b,

@@ -1,0 +1,187 @@
+diff --git a/System/CMakeLists.txt b/System/CMakeLists.txt
+index fe99287..3965076 100644
+--- a/System/CMakeLists.txt
++++ b/System/CMakeLists.txt
+@@ -212,11 +212,13 @@ list(APPEND SYS_SRCS
+     ${CMAKE_CURRENT_SOURCE_DIR}/applications/user/calc/CalcApp.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/applications/user/surface/SurfaceApp.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/applications/user/python/PythonApp.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/applications/user/existnn/ExistNNApp.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/applications/user/calc/CalcCatalog.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/applications/user/calc/CalcPretty.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/applications/user/calc/CalcStorage.cpp
+ )
+ 
++add_subdirectory(third_party/existnn)
+ add_subdirectory(third_party/micropython)
+ add_executable(sys.elf ${SYS_SRCS} $<TARGET_OBJECTS:calc_engine>)
+ 
+@@ -277,6 +279,7 @@ target_link_libraries(sys.elf
+     -Wl,--start-group
+     giac_cas
+     tommath_hp39
++    existnn_hp39
+     micropython_hp39
+     -lstdc++_nano
+     -lc_nano
+diff --git a/System/graphics/UICore.cpp b/System/graphics/UICore.cpp
+index 313a0eb..881f741 100644
+--- a/System/graphics/UICore.cpp
++++ b/System/graphics/UICore.cpp
+@@ -25,6 +25,7 @@
+ #include "applications/user/calc/CalcApp.h"
+ #include "applications/user/surface/SurfaceApp.h"
+ #include "applications/user/python/PythonApp.h"
++#include "applications/user/existnn/ExistNNApp.h"
+ 
+ #ifndef CONFIG_ENABLE_USB_CHARGING
+ #define CONFIG_ENABLE_USB_CHARGING 0
+@@ -613,18 +614,15 @@ static void drawMicroIcon(int cx, int cy, int tile_idx, uint8_t col) {
+     case 3: /* Python launcher; F4 is still the system dashboard. */
+         uidisp->draw_text_raw(cx-9, cy-4, 8, col, -1, "[2]");
+         break;
+-    case 4: /* Settings sliders (Set) */
+-        uidisp->draw_hline(x, x + 13, y + 3, col);
+-        uidisp->draw_rect(x + 3, y + 1, 3, 5, -1, col);
+-        uidisp->draw_hline(x, x + 13, y + 8, col);
+-        uidisp->draw_rect(x + 8, y + 6, 3, 5, -1, col);
++    case 4: /* ExistNN launcher [4] (Set remains on F5 softkey) */
++        uidisp->draw_text_raw(cx-9, cy-4, 8, col, -1, "[4]");
+         break;
+     default:
+         break;
+     }
+ }
+ 
+-// Large tiles for Calc and 3D. The Python shortcut is on the right.
++// Large tiles for Calc and 3D. Python [2] and ExistNN [4] are on the right.
+ static void drawAppTile(int y, bool surface) {
+     const bool selected = home_sel == (surface ? 3 : 0);
+     const int fg = selected ? UI_COL_WHITE : UI_COL_INK;
+@@ -658,8 +656,8 @@ static void drawPageApps(void) {
+     drawAppTile(20, false);
+     drawAppTile(65, true);
+ 
+-    /* Right 2x2 Quick Tiles (uniform 6px gutters): Files, Term, Python, Set */
+-    const char *tile_labels[4] = { UI_TAB_FILES, UI_TAB_TERM, "Python", UI_TAB_SET };
++    /* Right 2x2 Quick Tiles (uniform 6px gutters): Files, Term, Python, ExistNN */
++    const char *tile_labels[4] = { UI_TAB_FILES, UI_TAB_TERM, "Python", "ExistNN" };
+     const int tx_col[2] = { 132, 194 };
+     const int ty_row[2] = { 20, 65 };
+     const int tw = 56, th = 40;
+@@ -2355,9 +2353,20 @@ static void keyMsg(uint32_t key, int state) {
+             break;
+         case KEY_2:
+         case KEY_3:
++        case KEY_4:
+         case KEY_ENTER:
+             if (key == KEY_2 || (key == KEY_ENTER && home_sel == 4)) {
+                 finishPython(openPython(nullptr));
++            } else if (key == KEY_4 || (key == KEY_ENTER && home_sel == 5)) {
++                clearDesktopModifiers();
++                drainKeyFifo();
++                int ret = RunExistNNApp(uidisp);
++                drainKeyFifo();
++                home_sel = 0;
++                refreshIndicator();
++                if (ret == EXISTNN_CALC) launchCalc();
++                else if (ret == EXISTNN_SHUTDOWN) performShutdown();
++                else renderFullUI();
+             } else if (key == KEY_3 || home_sel == 3) {
+                 clearDesktopModifiers();
+                 drainKeyFifo();
+diff --git a/System/third_party/micropython/CMakeLists.txt b/System/third_party/micropython/CMakeLists.txt
+index 9a61f5d..dade218 100644
+--- a/System/third_party/micropython/CMakeLists.txt
++++ b/System/third_party/micropython/CMakeLists.txt
+@@ -1,12 +1,23 @@
+ # Pinned upstream sources, HP39 guards and generated headers in vendor/ (see vendor.sh).
++# MicroPython `existnn` module is consumed directly from ExistNN/mpy/modexistnn.c (SSOT).
++set(EXISTNN_ROOT "${CMAKE_SOURCE_DIR}/../ExistNN" CACHE PATH "Path to ExistNN core repository")
++include("${EXISTNN_ROOT}/cmake/existnn_core.cmake")
++
+ file(GLOB MP_CORE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/py/*.c")
+-add_library(micropython_hp39 STATIC hp39_mpy.c ${MP_CORE}
+-    vendor/shared/runtime/gchelper_generic.c)
++add_library(micropython_hp39 STATIC
++    hp39_mpy.c
++    ${EXISTNN_MPY_SOURCE}
++    ${MP_CORE}
++    vendor/shared/runtime/gchelper_generic.c
++)
+ target_include_directories(micropython_hp39 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
++    PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}/genhdr_override"
++    "${CMAKE_CURRENT_SOURCE_DIR}/vendor"
++)
+ target_compile_definitions(micropython_hp39 PRIVATE NDEBUG mp_init=hp39_vm_init)
+ target_compile_options(micropython_hp39 PRIVATE
+     -std=gnu99 -Os -mthumb -mthumb-interwork -mcpu=arm926ej-s -mlittle-endian
+     -mfloat-abi=soft --specs=nano.specs -fomit-frame-pointer
+     -ffunction-sections -fdata-sections)
+-target_link_libraries(micropython_hp39 PUBLIC m)
++target_link_libraries(micropython_hp39 PUBLIC m existnn_hp39)
+diff --git a/System/third_party/micropython/hp39_mpy.c b/System/third_party/micropython/hp39_mpy.c
+index a0be77f..0bdde9f 100644
+--- a/System/third_party/micropython/hp39_mpy.c
++++ b/System/third_party/micropython/hp39_mpy.c
+@@ -11,6 +11,8 @@
+ #include "shared/runtime/gchelper.h"
+ #include "shared/readline/readline.h"
+ 
++extern void existnn_mpy_cleanup_all(void);
++
+ #define VM_BUDGET 1000000u
+ #define STACK_LIMIT (12u * 1024u)
+ 
+@@ -192,6 +194,7 @@ int hp39_mpy_run(const char *src, size_t len, void *heap, size_t bytes, void *ct
+         }
+         mp_deinit();
+     }
++    existnn_mpy_cleanup_all();
+     memset(&mp_state_ctx, 0, sizeof(mp_state_ctx));
+     memset(&runner, 0, sizeof(runner));
+     return result;
+diff --git a/System/third_party/micropython/mpconfigport.h b/System/third_party/micropython/mpconfigport.h
+index 21d6aeb..2440be5 100644
+--- a/System/third_party/micropython/mpconfigport.h
++++ b/System/third_party/micropython/mpconfigport.h
+@@ -2,6 +2,10 @@
+ #include <port/mpconfigport_common.h>
+ 
+ #define MICROPY_CONFIG_ROM_LEVEL (MICROPY_CONFIG_ROM_LEVEL_MINIMUM)
++#define MICROPY_PY_BUILTINS_BYTEARRAY (1)
++#define MICROPY_PY_BUILTINS_MEMORYVIEW (1)
++#define MICROPY_PY_BUILTINS_SLICE (1)
++#define MICROPY_PY_ARRAY_SLICE_ASSIGN (1)
+ #define MICROPY_ENABLE_COMPILER (1)
+ #define MICROPY_ENABLE_GC (1)
+ #define MICROPY_PY_GC (1)
+@@ -30,6 +34,7 @@ extern const struct _mp_obj_fun_builtin_var_t hp39_show_data_obj;
+ #define MICROPY_PORT_BUILTINS \
+     { MP_ROM_QSTR(MP_QSTR_show_data), MP_ROM_PTR(&hp39_show_data_obj) },
+ #define MICROPY_GCREGS_SETJMP (1)
++#define MICROPY_EVENT_POLL_HOOK hp39_mpy_checkpoint();
+ #define MICROPY_VM_HOOK_INIT hp39_mpy_checkpoint();
+ #define MICROPY_VM_HOOK_LOOP hp39_mpy_checkpoint();
+ void hp39_mpy_checkpoint(void);
+diff --git a/System/third_party/micropython/vendor/genhdr/moduledefs.h b/System/third_party/micropython/vendor/genhdr/moduledefs.h
+index 89a15ab..604fb21 100644
+--- a/System/third_party/micropython/vendor/genhdr/moduledefs.h
++++ b/System/third_party/micropython/vendor/genhdr/moduledefs.h
+@@ -16,9 +16,14 @@ extern const struct _mp_obj_module_t mp_module_math;
+ #undef MODULE_DEF_MATH
+ #define MODULE_DEF_MATH { MP_ROM_QSTR(MP_QSTR_math), MP_ROM_PTR(&mp_module_math) },
+ 
++extern const struct _mp_obj_module_t mp_module_existnn;
++#undef MODULE_DEF_EXISTNN
++#define MODULE_DEF_EXISTNN { MP_ROM_QSTR(MP_QSTR_existnn), MP_ROM_PTR(&mp_module_existnn) },
++
+ 
+ #define MICROPY_REGISTERED_MODULES \
+     MODULE_DEF_BUILTINS \
++    MODULE_DEF_EXISTNN \
+     MODULE_DEF_GC \
+     MODULE_DEF_MATH \
+     MODULE_DEF___MAIN__ \

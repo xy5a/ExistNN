@@ -385,6 +385,131 @@ void q_lut_init_gelu(int8_t lut[256], int32_t in_scale_q16, int8_t in_zp,
     }
 }
 
+/* --- L2 Elementwise, Normalization, Decoding & Update Kernels --- */
+static inline int8_t q_clamp_i8(int32_t v) {
+    if (v > 127) return 127;
+    if (v < -128) return -128;
+    return (int8_t)v;
+}
+
+void q_add_i8(const int8_t *a, const int8_t *b, int8_t *out, int len, int rshift) {
+    if (!a || !b || !out || len <= 0) return;
+    if (rshift < 0) rshift = 0;
+    int32_t rnd = (rshift > 0) ? (1 << (rshift - 1)) : 0;
+    for (int i = 0; i < len; ++i) {
+        int32_t s = (int32_t)a[i] + (int32_t)b[i];
+        if (rshift > 0) s = (s + rnd) >> rshift;
+        out[i] = q_clamp_i8(s);
+    }
+}
+
+void q_mul_i8(const int8_t *a, const int8_t *b, int8_t *out, int len, int rshift) {
+    if (!a || !b || !out || len <= 0) return;
+    if (rshift < 0) rshift = 0;
+    int32_t rnd = (rshift > 0) ? (1 << (rshift - 1)) : 0;
+    for (int i = 0; i < len; ++i) {
+        int32_t p = (int32_t)a[i] * (int32_t)b[i];
+        if (rshift > 0) p = (p + rnd) >> rshift;
+        out[i] = q_clamp_i8(p);
+    }
+}
+
+/* Pure-integer 32-bit floor sqrt */
+static uint32_t q_isqrt_u32(uint32_t n) {
+    uint32_t x = n;
+    uint32_t res = 0U;
+    uint32_t bit = 1U << 30;
+    while (bit > x) bit >>= 2;
+    while (bit != 0U) {
+        if (x >= res + bit) {
+            x -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return res;
+}
+
+/* Pure-integer RMSNorm keeping output well-scaled in [-127, 127] with zero floating point. */
+void q_rmsnorm_i8(const int8_t *x, const int8_t *gamma, int8_t *out, int len) {
+    if (!x || !out || len <= 0) return;
+    uint32_t sum_sq = 0U;
+    for (int i = 0; i < len; ++i) {
+        int32_t v = (int32_t)x[i];
+        sum_sq += (uint32_t)(v * v);
+    }
+    uint32_t mean_sq_q8 = (uint32_t)(((uint64_t)sum_sq << 8) / (uint32_t)len);
+    uint32_t rms_q4 = q_isqrt_u32(mean_sq_q8 + 16U);
+    if (rms_q4 == 0U) rms_q4 = 1U;
+    int32_t inv_rms_q8 = (int32_t)((64U << 12) / rms_q4);
+    for (int i = 0; i < len; ++i) {
+        int32_t y = ((int32_t)x[i] * inv_rms_q8 + 128) >> 8;
+        if (gamma != NULL) {
+            y = (y * (int32_t)gamma[i] + 64) >> 7;
+        }
+        out[i] = q_clamp_i8(y);
+    }
+}
+
+static inline int q_mask_bit_allowed(const uint8_t *bitmask, int bitmask_bytes, int idx) {
+    if (bitmask == NULL) return 1;
+    int byte_i = idx >> 3;
+    if (byte_i >= bitmask_bytes) return 0;
+    return (bitmask[byte_i] >> (idx & 7)) & 1;
+}
+
+int q_argmax_mask_i8(const int8_t *v, int len, const uint8_t *bitmask, int bitmask_bytes) {
+    if (!v || len <= 0) return -1;
+    if (!bitmask) return q_argmax_i8(v, len);
+    int best_idx = -1;
+    int8_t best_val = -128;
+    for (int i = 0; i < len; ++i) {
+        if (!q_mask_bit_allowed(bitmask, bitmask_bytes, i)) continue;
+        if (best_idx < 0 || v[i] > best_val) {
+            best_val = v[i];
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+int q_topk_i8(const int8_t *v, int len, int k,
+              const uint8_t *bitmask, int bitmask_bytes,
+              int *out_idx, int8_t *out_val) {
+    if (!v || len <= 0 || k <= 0 || !out_idx || !out_val) return 0;
+    int count = 0;
+    for (int i = 0; i < len; ++i) {
+        if (!q_mask_bit_allowed(bitmask, bitmask_bytes, i)) continue;
+        int8_t val = v[i];
+        int pos = count;
+        if (pos < k) {
+            count++;
+        } else if (val <= out_val[k - 1]) {
+            continue;
+        } else {
+            pos = k - 1;
+        }
+        while (pos > 0 && val > out_val[pos - 1]) {
+            out_val[pos] = out_val[pos - 1];
+            out_idx[pos] = out_idx[pos - 1];
+            pos--;
+        }
+        out_val[pos] = val;
+        out_idx[pos] = i;
+    }
+    return count;
+}
+
+void q_sgd_step_i8(int8_t *w, const int8_t *grad, int len, uint8_t lr_shift) {
+    if (!w || !grad || len <= 0) return;
+    for (int i = 0; i < len; ++i) {
+        int32_t delta = (int32_t)grad[i] >> lr_shift;
+        w[i] = q_clamp_i8((int32_t)w[i] - delta);
+    }
+}
+
 /* Helper: load bias for a tile of output channels */
 static int q_load_bias(q_ctx_t *ctx, const q_tensor_t *b, int ch_start, int ch_count, int32_t *dst) {
     if (!b) {

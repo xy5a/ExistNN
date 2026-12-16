@@ -1,0 +1,138 @@
+diff --git a/tools/sbtools/crypto.cpp b/tools/sbtools/crypto.cpp
+index c07addb..31dd094 100644
+--- a/tools/sbtools/crypto.cpp
++++ b/tools/sbtools/crypto.cpp
+@@ -20,6 +20,128 @@
+  ****************************************************************************/
+ #include "crypto.h"
+ #include "misc.h"
++#ifdef __APPLE__
++#include <CommonCrypto/CommonCryptor.h>
++#include <CommonCrypto/CommonDigest.h>
++#include <stdlib.h>
++
++namespace
++{
++
++enum crypto_method_t g_cur_method = CRYPTO_NONE;
++uint8_t g_key[16];
++
++int cbc_mac2(
++    const uint8_t *in_data,
++    uint8_t *out_data,
++    int nr_blocks,
++    const uint8_t key[16],
++    const uint8_t iv[16],
++    uint8_t (*out_cbc_mac)[16],
++    bool encrypt)
++{
++    if(nr_blocks < 0 || iv == NULL || (nr_blocks > 0 && in_data == NULL))
++        return CRYPTO_ERROR_INVALID_OP;
++
++    if(encrypt)
++    {
++        CCCryptorRef ref = NULL;
++        if(CCCryptorCreate(kCCEncrypt, kCCAlgorithmAES128, 0, key, 16, iv, &ref) != kCCSuccess)
++            return CRYPTO_ERROR_INVALID_OP;
++        uint8_t tmp[16];
++        uint8_t *out_ptr = (out_data == NULL) ? tmp : out_data;
++        for(int i = 0; i < nr_blocks; ++i)
++        {
++            size_t moved = 0;
++            if(CCCryptorUpdate(ref, in_data, 16, out_ptr, 16, &moved) != kCCSuccess || moved != 16)
++            {
++                CCCryptorRelease(ref);
++                return CRYPTO_ERROR_INVALID_OP;
++            }
++            if(i == nr_blocks - 1 && out_cbc_mac)
++                memcpy(out_cbc_mac, out_ptr, 16);
++            if(out_data != NULL)
++                out_ptr += 16;
++            in_data += 16;
++        }
++        CCCryptorRelease(ref);
++        return CRYPTO_ERROR_SUCCESS;
++    }
++    else
++    {
++        if(out_cbc_mac || out_data == NULL)
++            return CRYPTO_ERROR_INVALID_OP;
++        if(nr_blocks == 0)
++            return CRYPTO_ERROR_SUCCESS;
++        CCCryptorRef ref = NULL;
++        if(CCCryptorCreate(kCCDecrypt, kCCAlgorithmAES128, 0, key, 16, iv, &ref) != kCCSuccess)
++            return CRYPTO_ERROR_INVALID_OP;
++        size_t total = static_cast<size_t>(nr_blocks) * 16;
++        size_t moved = 0;
++        CCCryptorStatus st = CCCryptorUpdate(ref, in_data, total, out_data, total, &moved);
++        CCCryptorRelease(ref);
++        return (st == kCCSuccess && moved == total) ? CRYPTO_ERROR_SUCCESS : CRYPTO_ERROR_INVALID_OP;
++    }
++}
++
++}
++
++int crypto_setup(struct crypto_key_t *key)
++{
++    if(key == NULL)
++        return CRYPTO_ERROR_BADSETUP;
++    g_cur_method = key->method;
++    if(g_cur_method == CRYPTO_KEY)
++    {
++        memcpy(g_key, key->u.key, 16);
++        return CRYPTO_ERROR_SUCCESS;
++    }
++    return CRYPTO_ERROR_BADSETUP;
++}
++
++int crypto_apply(
++    uint8_t *in_data,
++    uint8_t *out_data,
++    int nr_blocks,
++    uint8_t iv[16],
++    uint8_t (*out_cbc_mac)[16],
++    bool encrypt)
++{
++    if(g_cur_method == CRYPTO_KEY)
++        return cbc_mac2(in_data, out_data, nr_blocks, g_key, iv, out_cbc_mac, encrypt);
++    return CRYPTO_ERROR_BADSETUP;
++}
++
++void sha_1_init(struct sha_1_params_t *params)
++{
++    if(params == NULL) return;
++    memset(params->hash, 0, sizeof(params->hash));
++    CC_SHA1_CTX *ctx = static_cast<CC_SHA1_CTX *>(malloc(sizeof(CC_SHA1_CTX)));
++    CC_SHA1_Init(ctx);
++    params->object = ctx;
++}
++
++void sha_1_update(struct sha_1_params_t *params, uint8_t *buffer, size_t size)
++{
++    if(params == NULL || params->object == NULL || size == 0) return;
++    CC_SHA1_Update(static_cast<CC_SHA1_CTX *>(params->object), buffer, static_cast<CC_LONG>(size));
++}
++
++void sha_1_finish(struct sha_1_params_t *params)
++{
++    if(params == NULL || params->object == NULL) return;
++    CC_SHA1_CTX *ctx = static_cast<CC_SHA1_CTX *>(params->object);
++    CC_SHA1_Final(params->hash, ctx);
++    free(ctx);
++    params->object = NULL;
++}
++
++void sha_1_output(struct sha_1_params_t *params, uint8_t *out)
++{
++    if(params == NULL || out == NULL) return;
++    memcpy(out, params->hash, 20);
++}
++#else
+ #include <cryptopp/modes.h>
+ #include <cryptopp/aes.h>
+ #include <cryptopp/sha.h>
+@@ -161,3 +283,4 @@ void sha_1_output(struct sha_1_params_t *params, uint8_t *out)
+         return;
+     memcpy(out, params->hash, 20);
+ }
++#endif
